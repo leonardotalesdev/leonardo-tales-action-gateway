@@ -58,7 +58,7 @@ async function readManifest(state: StateReader, projectId: string) {
   return projectStoredManifest(state, projectId, row)
 }
 
-function qualificationEvent(record: ReconciliationRecord, runId: string) {
+export function qualificationEvent(record: ReconciliationRecord, runId: string) {
   const { qualification: q, qualificationDigest: checksum } = record.payload
   return validateExecutionAuditEvent({
     schemaVersion: 'execution-audit-event/v0.1', id: reconciliationEventId(record.id),

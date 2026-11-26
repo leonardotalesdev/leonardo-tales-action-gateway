@@ -51,7 +51,7 @@ async function readManifest(state, projectId) {
         refuse('corrupt-record');
     return projectStoredManifest(state, projectId, row);
 }
-function qualificationEvent(record, runId) {
+export function qualificationEvent(record, runId) {
     const { qualification: q, qualificationDigest: checksum } = record.payload;
     return validateExecutionAuditEvent({
         schemaVersion: 'execution-audit-event/v0.1', id: reconciliationEventId(record.id),

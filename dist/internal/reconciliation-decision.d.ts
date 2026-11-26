@@ -13,6 +13,22 @@ export declare class ReconciliationDecisionError extends Error {
     constructor(code: Refusal);
 }
 export declare function hasReconciliationData(rows: readonly LocalRecord[], auditText: string): boolean;
+export declare function qualificationEvent(record: ReconciliationRecord, runId: string): Readonly<{
+    schemaVersion: "execution-audit-event/v0.1";
+    id: string;
+    projectId: string;
+    taskId: string;
+    runId: string;
+    occurredAt: string;
+    type: import("./execution-audit.js").ExecutionAuditEventType;
+    actorId: string;
+    observationCode: string;
+    subjectRef: Readonly<{
+        kind: "proposal" | "run" | "execution" | "artifact";
+        id: string;
+        revision: number;
+    }>;
+}>;
 /** Callers consuming an existing decision must provide a fenced, durable state observation. */
 export declare function readReconciliationDecisions(state: StateReader, audit: AuditReader, projectId: string, rows?: readonly LocalRecord[]): Promise<ReadonlyMap<string, ReconciliationRecord>>;
 type QualificationHandle = Readonly<object>;

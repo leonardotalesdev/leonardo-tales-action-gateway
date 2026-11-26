@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto';
+import { isUtf8 } from 'node:buffer';
+import { maxBytes } from './local-record.js';
+export const auditJournalByteLimit = maxBytes;
 export class ExecutionAuditError extends Error {
     code;
     constructor(code) { super(code); this.code = code; }
@@ -53,11 +56,23 @@ function envelope(event, sequence, previousHash) {
     return Object.freeze({ schemaVersion: 'execution-audit-envelope/v0.1', sequence, event, previousHash,
         eventHash, chainHash: hash(JSON.stringify([sequence, previousHash, eventHash])) });
 }
+function encodeLine(event, sequence, previousHash) {
+    const record = envelope(event, sequence, previousHash);
+    const line = `${JSON.stringify(record)}\n`;
+    return { envelope: record, line, byteLength: Buffer.byteLength(line, 'utf8') };
+}
+export function encodeExecutionAuditLine(value, sequence, previousHash) {
+    if (!Number.isSafeInteger(sequence) || sequence < 1 || (sequence === 1 ? previousHash !== null
+        : typeof previousHash !== 'string' || !/^[a-f0-9]{64}$/.test(previousHash))) {
+        throw new ExecutionAuditError('invalid-event');
+    }
+    return encodeLine(validateExecutionAuditEvent(value), sequence, previousHash);
+}
 export function readExecutionAudit(text, projectId) {
     if (!text)
         return Object.freeze([]);
     try {
-        if (!text.endsWith('\n') || Buffer.byteLength(text) > 16 * 1024 * 1024)
+        if (!text.endsWith('\n') || Buffer.byteLength(text) > auditJournalByteLimit)
             throw new Error();
         const result = [];
         const ids = new Set();
@@ -78,6 +93,29 @@ export function readExecutionAudit(text, projectId) {
         throw new ExecutionAuditError('corrupt-audit');
     }
 }
+/** Strict byte-oriented validation for capacity calculations. Keep the input as the original prefix. */
+export function readExecutionAuditBytes(bytes, projectId) {
+    if (bytes.byteLength > auditJournalByteLimit || !isUtf8(bytes))
+        throw new ExecutionAuditError('corrupt-audit');
+    return readExecutionAudit(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8'), projectId);
+}
+function prepareAppend(records, event) {
+    const previous = records.find((entry) => entry.event.id === event.id);
+    if (previous) {
+        if (JSON.stringify(previous.event) !== JSON.stringify(event))
+            throw new ExecutionAuditError('event-conflict');
+        return { envelope: previous, line: null, byteLength: 0 };
+    }
+    return encodeLine(event, records.length + 1, records.at(-1)?.chainHash ?? null);
+}
+/** Price a validated append without altering or reserializing any historical bytes. */
+export function planExecutionAuditAppend(bytes, projectId, value) {
+    const event = validateExecutionAuditEvent(value);
+    if (event.projectId !== projectId)
+        throw new ExecutionAuditError('invalid-event');
+    const { envelope: record, byteLength, line } = prepareAppend(readExecutionAuditBytes(bytes, projectId), event);
+    return { envelope: record, byteLength, appendBytes: line === null ? null : Buffer.from(line, 'utf8') };
+}
 /** Historical observations only. Reading this log can never restore workflow or execution authority. */
 export function createExecutionAuditStore(port, projectId) {
     return Object.freeze({
@@ -90,15 +128,10 @@ export function createExecutionAuditStore(port, projectId) {
             await port.appendLine((history) => {
                 const records = readExecutionAudit(history, projectId);
                 verifyHistory?.(records);
-                const previous = records.find((entry) => entry.event.id === event.id);
-                if (previous) {
-                    if (JSON.stringify(previous.event) !== JSON.stringify(event))
-                        throw new ExecutionAuditError('event-conflict');
-                    result = previous;
-                    return null;
-                }
-                result = envelope(event, records.length + 1, records.at(-1)?.chainHash ?? null);
-                return JSON.stringify(result);
+                const planned = prepareAppend(records, event);
+                result = planned.envelope;
+                // The released text port adds the line terminator itself.
+                return planned.line?.slice(0, -1) ?? null;
             });
             if (!result)
                 throw new ExecutionAuditError('corrupt-audit');

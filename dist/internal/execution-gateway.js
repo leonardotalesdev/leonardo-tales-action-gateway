@@ -55,7 +55,7 @@ export function parseStoredProposal(record, version, hash) {
         fail('invalid-approval');
     return { proposal, taskRevision, binding, requestId };
 }
-function parseAttempt(record, projectId, hash) {
+export function parseAttempt(record, projectId, hash) {
     const raw = localObject(record.payload, ['schemaVersion', 'binding', 'phase', 'pendingEvents', 'result', 'createdAt']);
     const bound = localObject(raw.binding, ['projectId', 'taskId', 'runId', 'taskRevision', 'baseRunRevision', 'agentRef',
         'proposalRef', 'actionRef', 'proposalDigest', 'definitionDigest', 'policyProfileRef', 'policyInputDigest',

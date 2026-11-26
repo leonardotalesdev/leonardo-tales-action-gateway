@@ -1,8 +1,9 @@
+import { type Operation } from './action-allowance.js';
 import type { ActionDefinition, ActionTarget } from './action-contract.js';
 import { type DigestVersion } from './digest.js';
 import { type ExecutionAuditPort } from './execution-audit.js';
 import type { ActionPolicyProfile, ExactActionBinding } from './gateway-contract.js';
-import { type LocalRecordPort } from './local-store.js';
+import { type LocalRecord, type LocalRecordPort } from './local-store.js';
 type ReadState = Pick<LocalRecordPort, 'read' | 'checksumFor'>;
 export type ReconciliationSubject = Readonly<{
     projectId: string;
@@ -61,5 +62,5 @@ export declare const historicalProfile: ActionPolicyProfile;
  */
 export declare function readReconciliationSubject(state: ReadState, audit: Pick<ExecutionAuditPort, 'read'>, projectId: string, operationKey: string): Promise<SubjectResult>;
 /** With a stored witness, verify the original prefix of an intact, replay-validated Run. */
-export declare function reconstructReconciliationSubject(state: ReadState, audit: Pick<ExecutionAuditPort, 'read'>, projectId: string, operationKey: string, runRevisionAtQualification?: number): Promise<VerifiedSubject>;
+export declare function reconstructReconciliationSubject(state: ReadState, audit: Pick<ExecutionAuditPort, 'read'>, projectId: string, operationKey: string, runRevisionAtQualification?: number, parseOperation?: (row: LocalRecord) => Operation): Promise<VerifiedSubject>;
 export {};

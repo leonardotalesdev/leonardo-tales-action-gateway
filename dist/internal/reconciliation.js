@@ -68,7 +68,7 @@ export async function readReconciliationSubject(state, audit, projectId, operati
     return verified.status === 'eligible' ? verified.result : verified;
 }
 /** With a stored witness, verify the original prefix of an intact, replay-validated Run. */
-export async function reconstructReconciliationSubject(state, audit, projectId, operationKey, runRevisionAtQualification) {
+export async function reconstructReconciliationSubject(state, audit, projectId, operationKey, runRevisionAtQualification, parseOperation) {
     try {
         requireHistory(localId(operationKey) && localId(projectId));
         const read = async (kind, id) => {
@@ -85,7 +85,8 @@ export async function reconstructReconciliationSubject(state, audit, projectId, 
         const taskSpec = manifest.task;
         const { taskId } = taskStoreIdentity(taskSpec.id);
         const allowance = createTaskAllowance(projectId, taskId, taskSpec.cap, manifest);
-        const operation = allowance.parseOperation(operationRow);
+        // The proof still hashes the original row payload, including any validated private policy marker.
+        const operation = (parseOperation ?? allowance.parseOperation)(operationRow);
         requireHistory(operation.key === operationKey);
         if (operation.phase !== 'held')
             return refuse('not-held');

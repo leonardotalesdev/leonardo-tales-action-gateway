@@ -58,7 +58,7 @@ export function parseStoredProposal(record: LocalRecord, version: DigestVersion,
   return { proposal, taskRevision, binding, requestId }
 }
 
-function parseAttempt(record: LocalRecord, projectId: string, hash: SnapshotChecksum) {
+export function parseAttempt(record: LocalRecord, projectId: string, hash: SnapshotChecksum) {
   const raw = localObject(record.payload, ['schemaVersion', 'binding', 'phase', 'pendingEvents', 'result', 'createdAt'])
   const bound = localObject(raw.binding, ['projectId', 'taskId', 'runId', 'taskRevision', 'baseRunRevision', 'agentRef',
     'proposalRef', 'actionRef', 'proposalDigest', 'definitionDigest', 'policyProfileRef', 'policyInputDigest',

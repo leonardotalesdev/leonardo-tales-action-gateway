@@ -19,6 +19,10 @@ type Attempt = Readonly<{
     createdAt: string;
 }>;
 export declare function parseStoredProposal(record: LocalRecord, version: DigestVersion, hash: SnapshotChecksum): ProposalRecord;
+export declare function parseAttempt(record: LocalRecord, projectId: string, hash: SnapshotChecksum): {
+    record: LocalRecord;
+    value: Attempt;
+};
 export declare function loadAttempt(port: Pick<LocalRecordPort, 'read' | 'checksumFor'>, exact: ExactActionBinding, version: DigestVersion): Promise<{
     record: LocalRecord;
     value: Attempt;
