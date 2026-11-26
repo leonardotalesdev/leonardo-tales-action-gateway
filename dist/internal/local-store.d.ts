@@ -1,5 +1,5 @@
 import { type DigestVersion, type SnapshotChecksum } from './digest.js';
-import { type RecordBody } from './local-record.js';
+import { LocalStoreError, type RecordBody } from './local-record.js';
 export { copyLocalJson, LocalStoreError, type LocalStoreErrorCode } from './local-record.js';
 export type LocalRecord = RecordBody & Readonly<{
     digestVersion: DigestVersion;
@@ -48,6 +48,11 @@ type ReconciliationStoreOptions = Readonly<{
     stateCheckpoint?: LocalStoreOptions['checkpoint'];
     auditCheckpoint?: LocalStoreOptions['checkpoint'];
 }>;
+export declare class ProtectedWriterExitError extends LocalStoreError {
+    readonly phase: 'before-unlink' | 'after-unlink';
+    readonly cause: unknown;
+    constructor(phase: 'before-unlink' | 'after-unlink', cause: unknown);
+}
 export declare function isPairedReconciliationStore(value: unknown): value is PairedReconciliationStore;
 /** Share the explicit R2 locale policy with private R3 storage composition. */
 export declare function createExplicitStoreChecksum(locale?: string, deferLocaleValidation?: boolean): LocalRecordPort['checksumFor'];
@@ -93,6 +98,33 @@ export declare function openLocalRecordStore(directory: string, projectId: strin
 export declare function openLocalAuditPort(directory: string, projectId: string, options?: LocalStoreOptions): Promise<LocalAuditPort>;
 /** Pair existing state and audit beneath one verified Task directory. */
 export declare function openReconciliationStore(directory: string, projectId: string, options?: ReconciliationStoreOptions): Promise<PairedReconciliationStore>;
+type TaskEvidence = Readonly<{
+    state: HistoryReadPort;
+    journal(): Uint8Array;
+}>;
+type PhysicalTaskEvidence = TaskEvidence & Readonly<{
+    manifest: LocalRecord;
+    recordBytes(kind: string, id: string): Uint8Array | null;
+}>;
+type VerifiedTaskCutover = Readonly<{
+    historicalManifest: LocalRecord;
+    inheritedHeld: ReadonlySet<string>;
+    inheritedJournalLength: number;
+}>;
+export type VerifyTaskCutover = (evidence: PhysicalTaskEvidence) => VerifiedTaskCutover | Promise<VerifiedTaskCutover>;
+type ProtectedTaskEvidence = TaskEvidence & Omit<VerifiedTaskCutover, 'historicalManifest'>;
+type ProtectedTaskScope = Pick<LocalRecordPort, 'create' | 'save'> & Pick<LocalAuditPort, 'appendLine'> & Readonly<{
+    observe<T>(read: (evidence: ProtectedTaskEvidence) => Promise<T>): Promise<T>;
+}>;
+export type ProtectedTaskStore = Readonly<{
+    projectId: string;
+    exclusive<T>(verifyCutover: VerifyTaskCutover, work: (scope: ProtectedTaskScope) => Promise<T>): Promise<T>;
+}>;
+export declare function isProtectedTaskStore(value: unknown): value is ProtectedTaskStore;
+/** I5 supplies the cutover verifier. No released entry point opens this writer. */
+export declare function openProtectedTaskStore(directory: string, projectId: string, options?: Readonly<{
+    legacyDigestLocale?: string;
+}>): Promise<ProtectedTaskStore>;
 /** Existing Task paths only. The writer can replace just the canonical manifest. */
 export declare function openExistingPromotionStore(directory: string, projectId: string, checksumFor: LocalRecordPort['checksumFor'], options: LocalStoreOptions): Promise<{
     snapshot: () => Promise<{

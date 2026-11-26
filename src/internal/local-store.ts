@@ -2,11 +2,15 @@ import { constants } from 'node:fs'
 import { lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises'
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { isUtf8 } from 'node:buffer'
 
 import { computeRecordEnvelopeChecksum, computeSnapshotChecksum, createLegacySnapshotChecksum, currentDigestVersion, legacyDigestVersion,
   validateExplicitLegacyLocale, type DigestVersion, type SnapshotChecksum } from './digest.js'
 import { copyLocalJson, LocalStoreError, maxBytes, rejectLocalProxy, type RecordBody } from './local-record.js'
+import { readExecutionAuditBytes } from './execution-audit.js'
 import { isReconciliationRecordId, parseReconciliationDecision, sameQualification } from './reconciliation-record.js'
+import { projectManifest } from './store-manifest.js'
 
 export { copyLocalJson, LocalStoreError, type LocalStoreErrorCode } from './local-record.js'
 export type LocalRecord = RecordBody & Readonly<{ digestVersion: DigestVersion }>
@@ -53,6 +57,13 @@ type ReconciliationStoreOptions = Readonly<{
   auditCheckpoint?: LocalStoreOptions['checkpoint']
 }>
 const pairedStores = new WeakSet<PairedReconciliationStore>()
+const writerContext = new AsyncLocalStorage<{ pair?: object }>()
+
+export class ProtectedWriterExitError extends LocalStoreError {
+  constructor(readonly phase: 'before-unlink' | 'after-unlink', readonly cause: unknown) {
+    super('write-uncertain')
+  }
+}
 
 export function isPairedReconciliationStore(value: unknown): value is PairedReconciliationStore {
   return !!value && typeof value === 'object' && pairedStores.has(value as PairedReconciliationStore)
@@ -171,7 +182,10 @@ async function area(directory: string, projectId: string, options: LocalStoreOpt
   const base = join(directory, computeSnapshotChecksum(projectId))
   await safeDirectory(base, create)
   const lockPath = join(base, '.writer.lock')
-  async function writer<T>(work: (replace: (path: string, text: string) => Promise<void>) => Promise<T>): Promise<T> {
+  async function writer<T>(work: (replace: (path: string, text: string) => Promise<void>) => Promise<T>,
+    pair?: object): Promise<T> {
+    const enclosing = writerContext.getStore()?.pair
+    if (enclosing && enclosing !== pair) throw new LocalStoreError('locked')
     await safeDirectory(base, false)
     let lock
     try { lock = await open(lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600) }
@@ -206,15 +220,22 @@ async function area(directory: string, projectId: string, options: LocalStoreOpt
           if (!renamed) await unlink(temporary).catch((error) => { if (!errno(error, 'ENOENT')) throw error })
         }
       }
-      return await work(replace)
+      return await writerContext.run({ pair }, () => work(replace))
     } finally {
       active = false
-      await lock.close()
-      if (!uncertain) {
-        const named = await lstat(lockPath)
-        if (named.ino !== owner.ino || named.dev !== owner.dev || named.isSymbolicLink()) throw new LocalStoreError('write-uncertain')
-        await unlink(lockPath)
-        await syncDirectory(base)
+      let unlinked = false
+      try {
+        await lock.close()
+        if (!uncertain) {
+          const named = await lstat(lockPath)
+          if (named.ino !== owner.ino || named.dev !== owner.dev || named.isSymbolicLink()) throw new LocalStoreError('write-uncertain')
+          await unlink(lockPath)
+          unlinked = true
+          await syncDirectory(base)
+        }
+      } catch (error) {
+        if (pair) throw new ProtectedWriterExitError(unlinked ? 'after-unlink' : 'before-unlink', error)
+        throw error
       }
     }
   }
@@ -277,8 +298,7 @@ export async function openLocalRecordStore(directory: string, projectId: string,
 }
 
 async function openRecordStore(directory: string, projectId: string, options: LocalStoreOptions,
-  checksumFor: HistoryReadPort['checksumFor'], strictChecksumFor: HistoryReadPort['checksumFor'],
-  create: boolean): Promise<LocalTransactionalRecordPort> {
+  checksumFor: HistoryReadPort['checksumFor'], strictChecksumFor: HistoryReadPort['checksumFor'], create: boolean) {
   const { base, writer } = await area(directory, projectId, options, create)
   if (create) for (const kind of kinds) await safeDirectory(join(base, kind), true)
 
@@ -353,7 +373,7 @@ async function openRecordStore(directory: string, projectId: string, options: Lo
   return Object.freeze({ checksumFor, read, list,
     create: (record: RecordWrite) => writer((replace) => write(record, null, replace)),
     save: (record: RecordWrite, expectedRevision: number) => writer((replace) => write(record, expectedRevision, replace)),
-    exclusive: <T>(work: (port: LocalLockedRecordPort) => Promise<T>) => writer(async (replace) => {
+    exclusive: <T>(work: (port: LocalLockedRecordPort) => Promise<T>, pair?: object) => writer(async (replace) => {
       let active = true
       function check() { if (!active) throw new LocalStoreError('locked') }
       function history(strict: boolean): HistoryReadPort {
@@ -377,7 +397,7 @@ async function openRecordStore(directory: string, projectId: string, options: Lo
         save: async (record: RecordWrite, expected: number) => { check(); await write(record, expected, replace) },
       })
       try { return await work(scoped) } finally { active = false }
-    }),
+    }, pair),
   })
 }
 
@@ -432,6 +452,235 @@ export async function openReconciliationStore(
     audit,
   })
   pairedStores.add(store)
+  return store
+}
+
+type TaskEvidence = Readonly<{
+  state: HistoryReadPort
+  journal(): Uint8Array
+}>
+type PhysicalTaskEvidence = TaskEvidence & Readonly<{
+  manifest: LocalRecord
+  recordBytes(kind: string, id: string): Uint8Array | null
+}>
+type VerifiedTaskCutover = Readonly<{
+  historicalManifest: LocalRecord
+  inheritedHeld: ReadonlySet<string>
+  inheritedJournalLength: number
+}>
+export type VerifyTaskCutover = (evidence: PhysicalTaskEvidence) => VerifiedTaskCutover | Promise<VerifiedTaskCutover>
+type ProtectedTaskEvidence = TaskEvidence & Omit<VerifiedTaskCutover, 'historicalManifest'>
+type ProtectedTaskScope = Pick<LocalRecordPort, 'create' | 'save'> & Pick<LocalAuditPort, 'appendLine'> & Readonly<{
+  observe<T>(read: (evidence: ProtectedTaskEvidence) => Promise<T>): Promise<T>
+}>
+export type ProtectedTaskStore = Readonly<{
+  projectId: string
+  exclusive<T>(verifyCutover: VerifyTaskCutover, work: (scope: ProtectedTaskScope) => Promise<T>): Promise<T>
+}>
+const protectedStores = new WeakSet<ProtectedTaskStore>()
+
+export function isProtectedTaskStore(value: unknown): value is ProtectedTaskStore {
+  return !!value && typeof value === 'object' && protectedStores.has(value as ProtectedTaskStore)
+}
+
+/** I5 supplies the cutover verifier. No released entry point opens this writer. */
+export async function openProtectedTaskStore(directory: string, projectId: string,
+  options: Readonly<{ legacyDigestLocale?: string }> = {}): Promise<ProtectedTaskStore> {
+  if (!canonicalGatewayPath(directory)) throw new LocalStoreError('unsafe-path')
+  await verifyGatewayDirectory(directory)
+  const checksumFor = createExplicitStoreChecksum(options.legacyDigestLocale, true)
+  const stateDirectory = join(directory, 'state')
+  const auditDirectory = join(directory, 'audit')
+  const stateArea = await area(stateDirectory, projectId, {}, false)
+  const audit = await area(auditDirectory, projectId, {}, false)
+  const state = await openRecordStore(stateDirectory, projectId, {}, checksumFor, checksumFor, false)
+  const auditPath = join(audit.base, 'events.jsonl')
+  const manifestPath = join(stateArea.base, actionAllowanceKind, `${computeSnapshotChecksum(taskManifestId)}.json`)
+  // Synchronize children before the directories that contain their entries.
+  const paths = [...kinds.map((kind) => join(stateArea.base, kind)), audit.base, stateArea.base,
+    stateDirectory, auditDirectory, directory, dirname(directory)]
+  const identities = await Promise.all(paths.map(async (path) => {
+    await safeDirectory(path, false)
+    const { dev, ino } = await lstat(path, { bigint: true })
+    return { path, dev, ino }
+  }))
+
+  async function verifyPaths() {
+    await verifyGatewayDirectory(directory)
+    for (const { path, dev, ino } of identities) {
+      const entry = await lstat(path, { bigint: true })
+      if (!entry.isDirectory() || entry.dev !== dev || entry.ino !== ino) throw new LocalStoreError('unsafe-path')
+    }
+  }
+
+  function decode(bytes: Buffer | null, kind: string, id?: string) {
+    if (!bytes || !isUtf8(bytes)) throw new LocalStoreError('corrupt-record')
+    const { record } = decodeRecord(bytes.toString('utf8'), projectId, kind, checksumFor, id)
+    if (record.digestVersion === legacyDigestVersion) checksumFor(legacyDigestVersion)
+    return record
+  }
+
+  function requireEnabledManifest(record: LocalRecord) {
+    if (record.revision !== 3 || record.digestVersion !== currentDigestVersion) throw new LocalStoreError('invalid-record')
+  }
+
+  async function snapshot(verifyCutover: VerifyTaskCutover, isOwner: () => boolean) {
+    await verifyPaths()
+    const priorManifest = await readBytes(manifestPath)
+    requireEnabledManifest(decode(priorManifest, actionAllowanceKind, taskManifestId))
+    for (const { path } of identities) await syncDirectory(path)
+    await verifyPaths()
+
+    const collections = new Map<string, Map<string, { record: LocalRecord; bytes: Buffer }>>()
+    for (const kind of kinds) {
+      const path = join(stateArea.base, kind)
+      const records = new Map<string, { record: LocalRecord; bytes: Buffer }>()
+      collections.set(kind, records)
+      for (const name of (await readdir(path)).sort()) {
+        if (!/^[a-f0-9]{64}\.json$/.test(name)) continue
+        const bytes = await readBytes(join(path, name))
+        if (!bytes) throw new LocalStoreError('stale-revision')
+        const record = decode(bytes, kind)
+        if (name !== `${computeSnapshotChecksum(record.id)}.json` || records.has(record.id)) throw new LocalStoreError('corrupt-record')
+        records.set(record.id, { record, bytes })
+      }
+    }
+    const installed = collections.get(actionAllowanceKind)?.get(taskManifestId)
+    if (!installed || !installed.bytes.equals(priorManifest!)) throw new LocalStoreError('stale-revision')
+    const bytes = (await readBytes(auditPath)) ?? Buffer.alloc(0)
+    const events = readExecutionAuditBytes(bytes, projectId)
+    await verifyPaths()
+
+    function reader(check: () => void, historicalManifest?: LocalRecord): HistoryReadPort {
+      const select = (record: LocalRecord) =>
+        historicalManifest && record.kind === actionAllowanceKind && record.id === taskManifestId ? historicalManifest : record
+      return Object.freeze({
+        checksumFor(version) {
+          check()
+          const hash = checksumFor(version)
+          return (value) => { check(); return hash(value) }
+        },
+        async read(kind, id) {
+          check()
+          const row = collections.get(kind)?.get(id)
+          return row ? select(row.record) : null
+        },
+        async list(kind) {
+          check()
+          const records = collections.get(kind)
+          if (!records) throw new LocalStoreError('invalid-record')
+          return Object.freeze(Array.from(records.values(), ({ record }) => select(record)))
+        },
+      })
+    }
+
+    let verifying = true
+    const verifyScope = () => { if (!verifying || !isOwner()) throw new LocalStoreError('locked') }
+    let historicalManifest: LocalRecord
+    let inheritedHeld: Set<string>
+    let inheritedJournalLength: number
+    try {
+      const verified = await verifyCutover(Object.freeze({
+        get manifest() { verifyScope(); return installed.record },
+        state: reader(verifyScope),
+        journal() { verifyScope(); return Uint8Array.from(bytes) },
+        recordBytes(kind: string, id: string) {
+          verifyScope()
+          const row = collections.get(kind)?.get(id)
+          return row ? Uint8Array.from(row.bytes) : null
+        },
+      }))
+      const { digestVersion, ...body } = localObject(verified.historicalManifest, [...recordKeys, 'digestVersion'])
+      if (digestVersion !== currentDigestVersion) throw new LocalStoreError('corrupt-record')
+      historicalManifest = Object.freeze({ ...localRecord(body), digestVersion })
+      try {
+        if (!projectManifest(historicalManifest, projectId, checksumFor).storeGeneration) throw new Error()
+      } catch (error) {
+        if (error instanceof LocalStoreError && error.code === 'legacy-digest-locale-required') throw error
+        throw new LocalStoreError('corrupt-record')
+      }
+      inheritedHeld = new Set(verified.inheritedHeld)
+      inheritedJournalLength = verified.inheritedJournalLength
+      if (!Number.isSafeInteger(inheritedJournalLength) || inheritedJournalLength < 0 || inheritedJournalLength > events.length) {
+        throw new LocalStoreError('corrupt-record')
+      }
+    } finally { verifying = false }
+
+    return async <T>(read: (evidence: ProtectedTaskEvidence) => Promise<T>): Promise<T> => {
+      let observing = true
+      const check = () => { if (!observing || !isOwner()) throw new LocalStoreError('locked') }
+      try {
+        return await read(Object.freeze({
+          state: reader(check, historicalManifest),
+          journal() { check(); return Uint8Array.from(bytes) },
+          get inheritedHeld() { check(); return new Set(inheritedHeld) },
+          get inheritedJournalLength() { check(); return inheritedJournalLength },
+        }))
+      } finally { observing = false }
+    }
+  }
+
+  const store: ProtectedTaskStore = Object.freeze({
+    projectId,
+    async exclusive<T>(verifyCutover: VerifyTaskCutover, work: (scope: ProtectedTaskScope) => Promise<T>): Promise<T> {
+      if (writerContext.getStore()) throw new LocalStoreError('locked')
+      await verifyPaths()
+      const pair = {}
+      const isOwner = () => writerContext.getStore()?.pair === pair
+      return state.exclusive((stateWriter) => audit.writer(async (replaceAudit) => {
+        let observe = await snapshot(verifyCutover, isOwner)
+        let dirty = false
+        let active = true
+        let pending: Promise<unknown> | undefined
+        let failure: { error: unknown } | undefined
+        function run<U>(operation: () => Promise<U>) {
+          if (!active || !isOwner() || pending || failure) return Promise.reject(new LocalStoreError('locked'))
+          const result = Promise.resolve().then(operation)
+          pending = result
+          void result.then(() => { pending = undefined }, (error) => { pending = undefined; failure = { error } })
+          return result
+        }
+        const scope: ProtectedTaskScope = Object.freeze({
+          observe: (read) => run(async () => {
+            if (dirty) {
+              observe = await snapshot(verifyCutover, isOwner)
+              dirty = false
+            }
+            return observe(read)
+          }),
+          create: (record) => run(async () => { dirty = true; await stateWriter.create(record) }),
+          save: (record, revision) => run(async () => { dirty = true; await stateWriter.save(record, revision) }),
+          appendLine: (build) => run(async () => {
+            await verifyPaths()
+            const history = (await readBytes(auditPath)) ?? Buffer.alloc(0)
+            readExecutionAuditBytes(history, projectId)
+            const text = history.toString('utf8')
+            const line = build(text)
+            if (line === null) return null
+            if (typeof line !== 'string' || !line || /[\r\n]/.test(line)) throw new LocalStoreError('invalid-record')
+            const next = `${text}${line}\n`
+            // Physical replacement limits stay distinct from logical pricing.
+            if (Buffer.byteLength(next) > maxBytes) throw new LocalStoreError('invalid-record')
+            readExecutionAuditBytes(Buffer.from(next), projectId)
+            dirty = true
+            await replaceAudit(auditPath, next)
+            return line
+          }),
+        })
+        try {
+          const result = await work(scope)
+          if (pending) throw new LocalStoreError('locked')
+          if (failure) throw failure.error
+          return result
+        } finally {
+          active = false
+          // A started operation always finishes under both writers.
+          if (pending) await pending.catch(() => {})
+        }
+      }, pair), pair)
+    },
+  })
+  protectedStores.add(store)
   return store
 }
 
