@@ -120,7 +120,7 @@ export type ExecutionGatewayOptions = Readonly<{
     /** Trusted admission under the project writer, after policy/approval and before any dispatch reservation. */
     admit?(port: LocalLockedRecordPort, binding: ExactActionBinding): Promise<boolean>;
 }>;
-export type GatewayErrorCode = 'invalid-record' | 'invalid-proposal' | 'invalid-policy' | 'blocked-policy' | 'approval-required' | 'approval-denied' | 'invalid-approval' | 'expired' | 'stale-context' | 'scope-denied' | 'run-not-ready' | 'replay' | 'reconciliation-required' | 'storage-failure' | 'task-limit';
+export type GatewayErrorCode = 'invalid-record' | 'invalid-proposal' | 'invalid-policy' | 'blocked-policy' | 'approval-required' | 'approval-denied' | 'approval-history-incomplete' | 'audit-capacity-exhausted' | 'invalid-approval' | 'expired' | 'stale-context' | 'scope-denied' | 'run-not-ready' | 'replay' | 'reconciliation-required' | 'storage-failure' | 'task-limit';
 export declare class ExecutionGatewayError extends Error {
     readonly code: GatewayErrorCode;
     constructor(code: GatewayErrorCode);

@@ -54,10 +54,10 @@ try {
     assert.ok(entry.isFile() && /\.(js|d\.ts)$/.test(path), path)
     return path
   })
-  assert.equal(distFiles.length, 52)
+  assert.equal(distFiles.length, 56)
   const expectedPaths = [...distFiles, 'LICENSE', 'LICENSES/Apache-2.0.txt', 'README.md', 'package.json',
     rowExportExample, reconciliationExample].sort()
-  assert.equal(pack.files.length, 58)
+  assert.equal(pack.files.length, 62)
   assert.deepEqual(pack.files.map(({ path }) => path).sort(), expectedPaths)
   for (const { path, mode } of pack.files) {
     assert.ok(Number.isInteger(mode), path + ' archive mode')
@@ -113,6 +113,7 @@ try {
     "assert.deepEqual(Object.keys(api), ['createActionGateway', 'createTrustedReconciliationHost'])",
     ...['internal/audit-capacity', 'internal/audit-slot-classifier', 'internal/execution-gateway',
       'internal/store-promotion', 'internal/reconciliation', 'internal/protected-accounting',
+      'internal/protected-ordinary-storage', 'internal/ordinary-audit-capacity',
       'internal/reconciliation-decision', 'internal/reconciliation-record', 'internal/local-store',
       'internal/trusted-reconciliation-host', 'cli/promote-r2'].flatMap((path) =>
       [path, `dist/${path}.js`].map((specifier) =>

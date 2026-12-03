@@ -469,8 +469,8 @@ type VerifiedTaskCutover = Readonly<{
   inheritedJournalLength: number
 }>
 export type VerifyTaskCutover = (evidence: PhysicalTaskEvidence) => VerifiedTaskCutover | Promise<VerifiedTaskCutover>
-type ProtectedTaskEvidence = TaskEvidence & Omit<VerifiedTaskCutover, 'historicalManifest'>
-type ProtectedTaskScope = Pick<LocalRecordPort, 'create' | 'save'> & Pick<LocalAuditPort, 'appendLine'> & Readonly<{
+export type ProtectedTaskEvidence = TaskEvidence & Omit<VerifiedTaskCutover, 'historicalManifest'>
+export type ProtectedTaskScope = Pick<LocalRecordPort, 'create' | 'save'> & Pick<LocalAuditPort, 'appendLine'> & Readonly<{
   observe<T>(read: (evidence: ProtectedTaskEvidence) => Promise<T>): Promise<T>
 }>
 export type ProtectedTaskStore = Readonly<{
