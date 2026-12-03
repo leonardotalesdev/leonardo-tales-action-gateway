@@ -9,8 +9,8 @@ import { computeRecordEnvelopeChecksum, computeSnapshotChecksum, createLegacySna
   validateExplicitLegacyLocale, type DigestVersion, type SnapshotChecksum } from './digest.js'
 import { copyLocalJson, LocalStoreError, maxBytes, rejectLocalProxy, type RecordBody } from './local-record.js'
 import { readExecutionAuditBytes } from './execution-audit.js'
-import { isReconciliationRecordId, parseReconciliationDecision, sameQualification } from './reconciliation-record.js'
-import { projectManifest } from './store-manifest.js'
+import { isReconciliationRecordId, parseReconciliationDecision, reconciliationEventId, sameQualification } from './reconciliation-record.js'
+import { projectManifest, taskStoreIdentity } from './store-manifest.js'
 
 export { copyLocalJson, LocalStoreError, type LocalStoreErrorCode } from './local-record.js'
 export type LocalRecord = RecordBody & Readonly<{ digestVersion: DigestVersion }>
@@ -182,7 +182,7 @@ async function area(directory: string, projectId: string, options: LocalStoreOpt
   const base = join(directory, computeSnapshotChecksum(projectId))
   await safeDirectory(base, create)
   const lockPath = join(base, '.writer.lock')
-  async function writer<T>(work: (replace: (path: string, text: string) => Promise<void>) => Promise<T>,
+  async function writer<T>(work: (replace: (path: string, contents: string | Uint8Array) => Promise<void>) => Promise<T>,
     pair?: object): Promise<T> {
     const enclosing = writerContext.getStore()?.pair
     if (enclosing && enclosing !== pair) throw new LocalStoreError('locked')
@@ -197,15 +197,15 @@ async function area(directory: string, projectId: string, options: LocalStoreOpt
       await lock.writeFile(JSON.stringify({ schemaVersion: 'local-writer-lock/v0.1', projectId }))
       await lock.sync()
       await syncDirectory(base)
-      const replace = async (path: string, text: string) => {
+      const replace = async (path: string, contents: string | Uint8Array) => {
         if (!active) throw new LocalStoreError('locked')
-        if (Buffer.byteLength(text) > maxBytes) throw new LocalStoreError('invalid-record')
+        if (Buffer.byteLength(contents) > maxBytes) throw new LocalStoreError('invalid-record')
         await safeDirectory(dirname(path), false)
         const temporary = `${path}.tmp-${randomUUID()}`
         let renamed = false
         try {
           const handle = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
-          try { await handle.writeFile(text, 'utf8'); await handle.sync() } finally { await handle.close() }
+          try { await handle.writeFile(contents); await handle.sync() } finally { await handle.close() }
           await options.checkpoint?.('temporary-synced')
           if (!active) throw new LocalStoreError('locked')
           await rename(temporary, path)
@@ -469,13 +469,21 @@ type VerifiedTaskCutover = Readonly<{
   inheritedJournalLength: number
 }>
 export type VerifyTaskCutover = (evidence: PhysicalTaskEvidence) => VerifiedTaskCutover | Promise<VerifiedTaskCutover>
-export type ProtectedTaskEvidence = TaskEvidence & Omit<VerifiedTaskCutover, 'historicalManifest'>
+export type ProtectedTaskEvidence = TaskEvidence & Omit<VerifiedTaskCutover, 'historicalManifest'> & Readonly<{
+  cutoverDigest: string
+}>
 export type ProtectedTaskScope = Pick<LocalRecordPort, 'create' | 'save'> & Pick<LocalAuditPort, 'appendLine'> & Readonly<{
   observe<T>(read: (evidence: ProtectedTaskEvidence) => Promise<T>): Promise<T>
 }>
 export type ProtectedTaskStore = Readonly<{
   projectId: string
   exclusive<T>(verifyCutover: VerifyTaskCutover, work: (scope: ProtectedTaskScope) => Promise<T>): Promise<T>
+  /** A null plan refuses capacity. A verified duplicate returns a plan with no append bytes. */
+  qualifyBeforeAudit(verifyCutover: VerifyTaskCutover, expectedCutoverDigest: string,
+    revalidate: (state: HistoryReadPort, visibleJournal: Uint8Array) => Promise<LocalRecord>,
+    planAppend: (view: ProtectedTaskEvidence, record: LocalRecord) => Promise<Readonly<{ appendBytes: Uint8Array | null }> | null>,
+    finalize?: (view: ProtectedTaskEvidence, qualified: LocalRecord) => Promise<LocalRecord>
+  ): Promise<'qualified' | 'audit-capacity-exhausted' | LocalRecord>
 }>
 const protectedStores = new WeakSet<ProtectedTaskStore>()
 
@@ -504,6 +512,7 @@ export async function openProtectedTaskStore(directory: string, projectId: strin
     const { dev, ino } = await lstat(path, { bigint: true })
     return { path, dev, ino }
   }))
+  const physicalIdentity = identities.map(({ dev, ino }) => [String(dev), String(ino)])
 
   async function verifyPaths() {
     await verifyGatewayDirectory(directory)
@@ -524,11 +533,14 @@ export async function openProtectedTaskStore(directory: string, projectId: strin
     if (record.revision !== 3 || record.digestVersion !== currentDigestVersion) throw new LocalStoreError('invalid-record')
   }
 
-  async function snapshot(verifyCutover: VerifyTaskCutover, isOwner: () => boolean) {
+  async function snapshot(verifyCutover: VerifyTaskCutover, isOwner: () => boolean, fence: 'paired' | 'qualification' = 'paired') {
     await verifyPaths()
     const priorManifest = await readBytes(manifestPath)
     requireEnabledManifest(decode(priorManifest, actionAllowanceKind, taskManifestId))
-    for (const { path } of identities) await syncDirectory(path)
+    for (const { path } of identities) {
+      if (fence === 'qualification' && (path === audit.base || path === auditDirectory)) continue
+      await syncDirectory(path)
+    }
     await verifyPaths()
 
     const collections = new Map<string, Map<string, { record: LocalRecord; bytes: Buffer }>>()
@@ -613,6 +625,11 @@ export async function openProtectedTaskStore(directory: string, projectId: strin
         return await read(Object.freeze({
           state: reader(check, historicalManifest),
           journal() { check(); return Uint8Array.from(bytes) },
+          get cutoverDigest() {
+            check()
+            return createHash('sha256').update(installed.bytes).update('\0')
+              .update(JSON.stringify([physicalIdentity, historicalManifest, [...inheritedHeld].sort(), inheritedJournalLength])).digest('hex')
+          },
           get inheritedHeld() { check(); return new Set(inheritedHeld) },
           get inheritedJournalLength() { check(); return inheritedJournalLength },
         }))
@@ -620,8 +637,97 @@ export async function openProtectedTaskStore(directory: string, projectId: strin
     }
   }
 
+  function currentDecisionRecord(candidate: LocalRecord): LocalRecord {
+    const { digestVersion, ...body } = localObject(candidate, [...recordKeys, 'digestVersion'])
+    if (digestVersion !== currentDigestVersion) throw new LocalStoreError('invalid-record')
+    return Object.freeze({ ...localRecord(body), digestVersion })
+  }
+
   const store: ProtectedTaskStore = Object.freeze({
     projectId,
+    async qualifyBeforeAudit(verifyCutover, expectedCutoverDigest, revalidate, planAppend, finalize) {
+      if (writerContext.getStore()) throw new LocalStoreError('locked')
+      if (typeof planAppend !== 'function' || (finalize !== undefined && typeof finalize !== 'function')) {
+        throw new LocalStoreError('invalid-record')
+      }
+      await verifyPaths()
+      const pair = {}
+      const isOwner = () => writerContext.getStore()?.pair === pair
+      return state.exclusive(async (stateWriter) => {
+        const observe = await snapshot(verifyCutover, isOwner, 'qualification')
+        const qualified = await observe(async (view) => {
+          if (view.cutoverDigest !== expectedCutoverDigest) throw new LocalStoreError('stale-revision')
+          // Journal bytes seen with S alone can only be compared to the earlier paired witness.
+          const record = currentDecisionRecord(await revalidate(view.state, view.journal()))
+          const decision = parseReconciliationDecision(record)
+          const manifest = await view.state.read(actionAllowanceKind, taskManifestId)
+          if (!manifest) throw new LocalStoreError('corrupt-record')
+          const { configuration, storeGeneration } = projectManifest(manifest, projectId, view.state.checksumFor)
+          if (record.projectId !== projectId || decision.phase !== 'qualified' || decision.qualification.storeGeneration !== storeGeneration
+            || decision.qualification.taskId !== taskStoreIdentity(configuration.task.id).taskId) {
+            throw new LocalStoreError('invalid-record')
+          }
+          return record
+        })
+        await verifyPaths()
+        const prior = await stateWriter.strictHistory.read(actionAllowanceKind, qualified.id)
+        if (prior) {
+          if (computeSnapshotChecksum(prior) !== computeSnapshotChecksum(qualified)) throw new LocalStoreError('stale-revision')
+        } else {
+          await stateWriter.create(qualified)
+        }
+        // Keep S through the real acquisition of A. A contended audit writer leaves revision 1 intact.
+        return audit.writer(async (replaceAudit) => {
+          async function withDurableDecision<T>(expected: LocalRecord,
+            work: (view: ProtectedTaskEvidence, durable: LocalRecord) => Promise<T>): Promise<T> {
+            const observePaired = await snapshot(verifyCutover, isOwner)
+            return observePaired(async (view) => {
+              if (view.cutoverDigest !== expectedCutoverDigest) throw new LocalStoreError('stale-revision')
+              const durable = await view.state.read(actionAllowanceKind, expected.id)
+              if (!durable || computeSnapshotChecksum(durable) !== computeSnapshotChecksum(expected)) {
+                throw new LocalStoreError('stale-revision')
+              }
+              return work(view, durable)
+            })
+          }
+          const next = await withDurableDecision(qualified, async (view, durable) => {
+            const plan = await planAppend(view, durable)
+            if (plan === null) return 'audit-capacity-exhausted' as const
+            const append = plan.appendBytes
+            if (append === null) return 'qualified' as const
+            const journal = view.journal()
+            if (!(append instanceof Uint8Array) || !append.byteLength || append.byteLength > maxBytes - journal.byteLength) {
+              throw new LocalStoreError('invalid-record')
+            }
+            const bytes = Buffer.from(append)
+            const updated = Buffer.concat([journal, bytes])
+            const line = readExecutionAuditBytes(updated, projectId).at(-1)
+            if (!line || line.event.type !== 'reconciliation-decision-qualified' || line.event.id !== reconciliationEventId(durable.id)
+              || line.event.subjectRef.kind !== 'artifact' || line.event.subjectRef.id !== durable.id || line.event.subjectRef.revision !== 1
+              || !bytes.equals(Buffer.from(JSON.stringify(line) + '\n'))) throw new LocalStoreError('invalid-record')
+            return updated
+          })
+          if (next === 'audit-capacity-exhausted') return next
+          if (next !== 'qualified') {
+            await verifyPaths()
+            await replaceAudit(auditPath, next)
+          }
+          if (!finalize) return 'qualified' as const
+
+          const applied = await withDurableDecision(qualified, async (view, durable) => {
+            const record = currentDecisionRecord(await finalize(view, durable))
+            if (record.id !== durable.id || record.projectId !== durable.projectId || record.kind !== durable.kind
+              || record.revision !== 2 || parseReconciliationDecision(record).phase !== 'applied') {
+              throw new LocalStoreError('invalid-record')
+            }
+            return record
+          })
+          await verifyPaths()
+          await stateWriter.save(applied, 1)
+          return withDurableDecision(applied, async (_view, durable) => durable)
+        }, pair)
+      }, pair)
+    },
     async exclusive<T>(verifyCutover: VerifyTaskCutover, work: (scope: ProtectedTaskScope) => Promise<T>): Promise<T> {
       if (writerContext.getStore()) throw new LocalStoreError('locked')
       await verifyPaths()

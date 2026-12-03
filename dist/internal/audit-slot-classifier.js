@@ -29,6 +29,9 @@ function same(left, right) { return digest(left) === digest(right); }
 function eventId(proposalId, type, code) {
     return `event-${digest([proposalId, 1, type, code])}`;
 }
+export function proposalObservationIds(proposalId) {
+    return proposalObservations.map(([type, code]) => eventId(proposalId, type, code));
+}
 function snapshot(state, projectId, records) {
     const rows = new Map();
     for (const [index, kind] of collections.entries()) {
@@ -46,7 +49,7 @@ function snapshot(state, projectId, records) {
         async read(kind, id) { return rows.get(kind)?.get(id) ?? null; },
     };
 }
-function operationReader(projectId, taskId, configuration) {
+export function operationReader(projectId, taskId, configuration) {
     const { parseOperation } = createTaskAllowance(projectId, taskId, configuration.task.cap, configuration);
     return (row) => {
         if (!row.payload || typeof row.payload !== 'object' || !Object.hasOwn(row.payload, 'auditCapacityPlan')) {
@@ -191,8 +194,8 @@ function readOwners(view, configuration, projectId, inheritedHeld) {
 function attachJournal(owners, journal, inheritedJournalLength, qualifications, taskId) {
     const byEventId = new Map();
     for (const owner of owners.values()) {
-        for (const [type, code] of proposalObservations)
-            byEventId.set(eventId(owner.row.id, type, code), owner);
+        for (const id of proposalObservationIds(owner.row.id))
+            byEventId.set(id, owner);
     }
     for (const entry of journal) {
         const { event, sequence } = entry;

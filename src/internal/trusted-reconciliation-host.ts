@@ -3,8 +3,8 @@ import { types } from 'node:util'
 import { validateExplicitLegacyLocale } from './digest.js'
 import { ExecutionAuditError } from './execution-audit.js'
 import { canonicalGatewayPath, localId, localObject, localRevision, localTimestamp, LocalStoreError,
-  openReconciliationStore } from './local-store.js'
-import { createReconciliationDecisionKernel, ReconciliationDecisionError } from './reconciliation-decision.js'
+  openProtectedTaskStore, openReconciliationStore, type VerifyTaskCutover } from './local-store.js'
+import { createProtectedQualificationKernel, createReconciliationDecisionKernel, ReconciliationDecisionError } from './reconciliation-decision.js'
 import type { Qualification, ReconciliationRecord } from './reconciliation-record.js'
 import { taskStoreIdentity } from './store-manifest.js'
 
@@ -264,6 +264,13 @@ function finalReceipt(status: 'applied' | 'replayed', record: ReconciliationReco
     outcome: outcome === 'confirmed-effect' ? 'reconciled-effect' : 'reconciled-no-effect' })
 }
 
+async function assessObserved(input: TrustedReconciliationRequest, host: TrustedReconciliationHostOptions['host'],
+  storeGeneration: string, observed: ObservedSubject): Promise<Qualification | null> {
+  const context = resolverContext(input, host.actorId, storeGeneration, observed)
+  const resolved = await resolveAssessment(host.resolveEvidence, context)
+  return resolved.status === 'unresolved' ? null : qualification(context, resolved)
+}
+
 function refusalCode(error: unknown, stage: 'opening' | 'observing' | 'applying'): TrustedReconciliationRefusalCode {
   if (error instanceof HostRefusal) return error.code
   if (error instanceof ReconciliationDecisionError) {
@@ -300,7 +307,7 @@ function refusalCode(error: unknown, stage: 'opening' | 'observing' | 'applying'
 
 /** Trusted local host only. Keep the controller outside model-facing tool registries. */
 export async function createTrustedReconciliationHost(options: TrustedReconciliationHostOptions): Promise<TrustedReconciliationHost> {
-  const { directory, taskId, legacyDigestLocale, host: { actorId, now, resolveEvidence } } = config(options)
+  const { directory, taskId, legacyDigestLocale, host } = config(options)
   if (!canonicalGatewayPath(directory) || directory.includes('\0')) refuse('unsafe-store')
   const { projectId } = taskStoreIdentity(taskId)
 
@@ -310,7 +317,7 @@ export async function createTrustedReconciliationHost(options: TrustedReconcilia
   try {
     const store = await openReconciliationStore(directory, projectId, { legacyDigestLocale })
     opening = false
-    kernel = createReconciliationDecisionKernel({ store, now })
+    kernel = createReconciliationDecisionKernel({ store, now: host.now })
     storeGeneration = await kernel.validateStore(taskId)
   } catch (error) { refuse(refusalCode(error, opening ? 'opening' : 'observing')) }
 
@@ -319,12 +326,10 @@ export async function createTrustedReconciliationHost(options: TrustedReconcilia
       let applying = false
       try {
         const input = request(value)
-        const observed = await kernel.observe({ ...input, actorId, storeGeneration })
+        const observed = await kernel.observe({ ...input, actorId: host.actorId, storeGeneration })
         if (observed.status === 'replayed') return finalReceipt('replayed', observed.record)
-        const context = resolverContext(input, actorId, storeGeneration, observed.result)
-        const resolved = await resolveAssessment(resolveEvidence, context)
-        if (resolved.status === 'unresolved') return Object.freeze({ status: 'unresolved', ...input })
-        const q = qualification(context, resolved)
+        const q = await assessObserved(input, host, storeGeneration, observed.result)
+        if (!q) return Object.freeze({ status: 'unresolved', ...input })
         applying = true
         const handle = kernel.issuer.issue(q)
         const { status, record } = await kernel.adjudicator.applyWithDisposition(handle)
@@ -333,5 +338,61 @@ export async function createTrustedReconciliationHost(options: TrustedReconcilia
         return Object.freeze({ status: 'refused', code: refusalCode(error, applying ? 'applying' : 'observing') })
       }
     },
+  })
+}
+
+type CapacityRefusal = Readonly<{ status: 'refused'; code: 'audit-capacity-exhausted' }>
+type QualificationResult = Readonly<{ status: 'qualified' }> | CapacityRefusal
+  | Extract<TrustedReconciliationReceipt, { status: 'unresolved' | 'refused' }>
+type ProtectedReconciliationReceipt = TrustedReconciliationReceipt | CapacityRefusal
+
+async function openProtectedReconciliation(options: TrustedReconciliationHostOptions,
+  verifyCutover: VerifyTaskCutover) {
+  const { directory, taskId, legacyDigestLocale, host } = config(options)
+  if (!canonicalGatewayPath(directory) || directory.includes('\0')) refuse('unsafe-store')
+  const { projectId } = taskStoreIdentity(taskId)
+  let kernel: ReturnType<typeof createProtectedQualificationKernel>
+  try {
+    const store = await openProtectedTaskStore(directory, projectId, { legacyDigestLocale })
+    kernel = createProtectedQualificationKernel(store, verifyCutover, host.now)
+  } catch (error) { refuse(refusalCode(error, 'opening')) }
+
+  function run(value: TrustedReconciliationRequest, mode: 'qualify'): Promise<QualificationResult>
+  function run(value: TrustedReconciliationRequest, mode: 'apply'): Promise<ProtectedReconciliationReceipt>
+  async function run(value: TrustedReconciliationRequest, mode: 'qualify' | 'apply'): Promise<QualificationResult | ProtectedReconciliationReceipt> {
+    let applying = false
+    try {
+      const input = request(value)
+      const observed = await kernel.observe(taskId, { ...input, actorId: host.actorId }, mode)
+      if (observed.status === 'replayed') return finalReceipt('replayed', observed.record)
+      const q = await assessObserved(input, host, observed.storeGeneration, observed.result)
+      if (!q) return Object.freeze({ status: 'unresolved', ...input })
+      applying = true
+      const result = await observed.qualify(q)
+      if (result === 'audit-capacity-exhausted') return Object.freeze({ status: 'refused', code: result })
+      if (result === 'qualified') return Object.freeze({ status: result })
+      return finalReceipt(result.status, result.record)
+    } catch (error) {
+      return Object.freeze({ status: 'refused', code: refusalCode(error, applying ? 'applying' : 'observing') })
+    }
+  }
+  return run
+}
+
+/** Internal T9 entry point for a durable qualification with the original hold. */
+export async function createProtectedReconciliationQualifier(options: TrustedReconciliationHostOptions,
+  verifyCutover: VerifyTaskCutover) {
+  const run = await openProtectedReconciliation(options, verifyCutover)
+  return Object.freeze({
+    qualify: (value: TrustedReconciliationRequest) => run(value, 'qualify'),
+  })
+}
+
+/** Internal T9/T10 entry point for a verified protected store. */
+export async function createProtectedReconciliationHost(options: TrustedReconciliationHostOptions,
+  verifyCutover: VerifyTaskCutover) {
+  const run = await openProtectedReconciliation(options, verifyCutover)
+  return Object.freeze({
+    reconcile: (value: TrustedReconciliationRequest) => run(value, 'apply'),
   })
 }

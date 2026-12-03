@@ -1,3 +1,4 @@
+import { type VerifyTaskCutover } from './local-store.js';
 type EvidenceRef = Readonly<{
     id: string;
     revision: number;
@@ -98,4 +99,22 @@ export type TrustedReconciliationHost = Readonly<{
 }>;
 /** Trusted local host only. Keep the controller outside model-facing tool registries. */
 export declare function createTrustedReconciliationHost(options: TrustedReconciliationHostOptions): Promise<TrustedReconciliationHost>;
+type CapacityRefusal = Readonly<{
+    status: 'refused';
+    code: 'audit-capacity-exhausted';
+}>;
+type QualificationResult = Readonly<{
+    status: 'qualified';
+}> | CapacityRefusal | Extract<TrustedReconciliationReceipt, {
+    status: 'unresolved' | 'refused';
+}>;
+type ProtectedReconciliationReceipt = TrustedReconciliationReceipt | CapacityRefusal;
+/** Internal T9 entry point for a durable qualification with the original hold. */
+export declare function createProtectedReconciliationQualifier(options: TrustedReconciliationHostOptions, verifyCutover: VerifyTaskCutover): Promise<Readonly<{
+    qualify: (value: TrustedReconciliationRequest) => Promise<QualificationResult>;
+}>>;
+/** Internal T9/T10 entry point for a verified protected store. */
+export declare function createProtectedReconciliationHost(options: TrustedReconciliationHostOptions, verifyCutover: VerifyTaskCutover): Promise<Readonly<{
+    reconcile: (value: TrustedReconciliationRequest) => Promise<ProtectedReconciliationReceipt>;
+}>>;
 export {};

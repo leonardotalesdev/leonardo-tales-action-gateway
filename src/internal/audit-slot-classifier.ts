@@ -70,6 +70,10 @@ function eventId(proposalId: string, type: string, code: string) {
   return `event-${digest([proposalId, 1, type, code])}`
 }
 
+export function proposalObservationIds(proposalId: string) {
+  return proposalObservations.map(([type, code]) => eventId(proposalId, type, code))
+}
+
 function snapshot(state: StateReader, projectId: string, records: readonly (readonly LocalRecord[])[]) {
   const rows = new Map<string, Map<string, LocalRecord>>()
   for (const [index, kind] of collections.entries()) {
@@ -89,7 +93,7 @@ function snapshot(state: StateReader, projectId: string, records: readonly (read
   }
 }
 
-function operationReader(projectId: string, taskId: string, configuration: Configuration) {
+export function operationReader(projectId: string, taskId: string, configuration: Configuration) {
   const { parseOperation } = createTaskAllowance(projectId, taskId, configuration.task.cap, configuration)
   return (row: LocalRecord) => {
     if (!row.payload || typeof row.payload !== 'object' || !Object.hasOwn(row.payload, 'auditCapacityPlan')) {
@@ -239,7 +243,7 @@ function attachJournal(owners: ReadonlyMap<string, Owner>, journal: readonly Exe
   qualifications: ReadonlyMap<string, Owner>, taskId: string) {
   const byEventId = new Map<string, Owner>()
   for (const owner of owners.values()) {
-    for (const [type, code] of proposalObservations) byEventId.set(eventId(owner.row.id, type, code), owner)
+    for (const id of proposalObservationIds(owner.row.id)) byEventId.set(id, owner)
   }
   for (const entry of journal) {
     const { event, sequence } = entry

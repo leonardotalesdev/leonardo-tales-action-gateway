@@ -112,13 +112,19 @@ type VerifiedTaskCutover = Readonly<{
     inheritedJournalLength: number;
 }>;
 export type VerifyTaskCutover = (evidence: PhysicalTaskEvidence) => VerifiedTaskCutover | Promise<VerifiedTaskCutover>;
-export type ProtectedTaskEvidence = TaskEvidence & Omit<VerifiedTaskCutover, 'historicalManifest'>;
+export type ProtectedTaskEvidence = TaskEvidence & Omit<VerifiedTaskCutover, 'historicalManifest'> & Readonly<{
+    cutoverDigest: string;
+}>;
 export type ProtectedTaskScope = Pick<LocalRecordPort, 'create' | 'save'> & Pick<LocalAuditPort, 'appendLine'> & Readonly<{
     observe<T>(read: (evidence: ProtectedTaskEvidence) => Promise<T>): Promise<T>;
 }>;
 export type ProtectedTaskStore = Readonly<{
     projectId: string;
     exclusive<T>(verifyCutover: VerifyTaskCutover, work: (scope: ProtectedTaskScope) => Promise<T>): Promise<T>;
+    /** A null plan refuses capacity. A verified duplicate returns a plan with no append bytes. */
+    qualifyBeforeAudit(verifyCutover: VerifyTaskCutover, expectedCutoverDigest: string, revalidate: (state: HistoryReadPort, visibleJournal: Uint8Array) => Promise<LocalRecord>, planAppend: (view: ProtectedTaskEvidence, record: LocalRecord) => Promise<Readonly<{
+        appendBytes: Uint8Array | null;
+    }> | null>, finalize?: (view: ProtectedTaskEvidence, qualified: LocalRecord) => Promise<LocalRecord>): Promise<'qualified' | 'audit-capacity-exhausted' | LocalRecord>;
 }>;
 export declare function isProtectedTaskStore(value: unknown): value is ProtectedTaskStore;
 /** I5 supplies the cutover verifier. No released entry point opens this writer. */

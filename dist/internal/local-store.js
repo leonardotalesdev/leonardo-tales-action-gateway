@@ -7,8 +7,8 @@ import { isUtf8 } from 'node:buffer';
 import { computeRecordEnvelopeChecksum, computeSnapshotChecksum, createLegacySnapshotChecksum, currentDigestVersion, legacyDigestVersion, validateExplicitLegacyLocale } from './digest.js';
 import { copyLocalJson, LocalStoreError, maxBytes, rejectLocalProxy } from './local-record.js';
 import { readExecutionAuditBytes } from './execution-audit.js';
-import { isReconciliationRecordId, parseReconciliationDecision, sameQualification } from './reconciliation-record.js';
-import { projectManifest } from './store-manifest.js';
+import { isReconciliationRecordId, parseReconciliationDecision, reconciliationEventId, sameQualification } from './reconciliation-record.js';
+import { projectManifest, taskStoreIdentity } from './store-manifest.js';
 export { copyLocalJson, LocalStoreError } from './local-record.js';
 const pairedStores = new WeakSet();
 const writerContext = new AsyncLocalStorage();
@@ -190,10 +190,10 @@ async function area(directory, projectId, options, create = true) {
             await lock.writeFile(JSON.stringify({ schemaVersion: 'local-writer-lock/v0.1', projectId }));
             await lock.sync();
             await syncDirectory(base);
-            const replace = async (path, text) => {
+            const replace = async (path, contents) => {
                 if (!active)
                     throw new LocalStoreError('locked');
-                if (Buffer.byteLength(text) > maxBytes)
+                if (Buffer.byteLength(contents) > maxBytes)
                     throw new LocalStoreError('invalid-record');
                 await safeDirectory(dirname(path), false);
                 const temporary = `${path}.tmp-${randomUUID()}`;
@@ -201,7 +201,7 @@ async function area(directory, projectId, options, create = true) {
                 try {
                     const handle = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
                     try {
-                        await handle.writeFile(text, 'utf8');
+                        await handle.writeFile(contents);
                         await handle.sync();
                     }
                     finally {
@@ -516,6 +516,7 @@ export async function openProtectedTaskStore(directory, projectId, options = {})
         const { dev, ino } = await lstat(path, { bigint: true });
         return { path, dev, ino };
     }));
+    const physicalIdentity = identities.map(({ dev, ino }) => [String(dev), String(ino)]);
     async function verifyPaths() {
         await verifyGatewayDirectory(directory);
         for (const { path, dev, ino } of identities) {
@@ -536,12 +537,15 @@ export async function openProtectedTaskStore(directory, projectId, options = {})
         if (record.revision !== 3 || record.digestVersion !== currentDigestVersion)
             throw new LocalStoreError('invalid-record');
     }
-    async function snapshot(verifyCutover, isOwner) {
+    async function snapshot(verifyCutover, isOwner, fence = 'paired') {
         await verifyPaths();
         const priorManifest = await readBytes(manifestPath);
         requireEnabledManifest(decode(priorManifest, actionAllowanceKind, taskManifestId));
-        for (const { path } of identities)
+        for (const { path } of identities) {
+            if (fence === 'qualification' && (path === audit.base || path === auditDirectory))
+                continue;
             await syncDirectory(path);
+        }
         await verifyPaths();
         const collections = new Map();
         for (const kind of kinds) {
@@ -635,6 +639,11 @@ export async function openProtectedTaskStore(directory, projectId, options = {})
                 return await read(Object.freeze({
                     state: reader(check, historicalManifest),
                     journal() { check(); return Uint8Array.from(bytes); },
+                    get cutoverDigest() {
+                        check();
+                        return createHash('sha256').update(installed.bytes).update('\0')
+                            .update(JSON.stringify([physicalIdentity, historicalManifest, [...inheritedHeld].sort(), inheritedJournalLength])).digest('hex');
+                    },
                     get inheritedHeld() { check(); return new Set(inheritedHeld); },
                     get inheritedJournalLength() { check(); return inheritedJournalLength; },
                 }));
@@ -644,8 +653,106 @@ export async function openProtectedTaskStore(directory, projectId, options = {})
             }
         };
     }
+    function currentDecisionRecord(candidate) {
+        const { digestVersion, ...body } = localObject(candidate, [...recordKeys, 'digestVersion']);
+        if (digestVersion !== currentDigestVersion)
+            throw new LocalStoreError('invalid-record');
+        return Object.freeze({ ...localRecord(body), digestVersion });
+    }
     const store = Object.freeze({
         projectId,
+        async qualifyBeforeAudit(verifyCutover, expectedCutoverDigest, revalidate, planAppend, finalize) {
+            if (writerContext.getStore())
+                throw new LocalStoreError('locked');
+            if (typeof planAppend !== 'function' || (finalize !== undefined && typeof finalize !== 'function')) {
+                throw new LocalStoreError('invalid-record');
+            }
+            await verifyPaths();
+            const pair = {};
+            const isOwner = () => writerContext.getStore()?.pair === pair;
+            return state.exclusive(async (stateWriter) => {
+                const observe = await snapshot(verifyCutover, isOwner, 'qualification');
+                const qualified = await observe(async (view) => {
+                    if (view.cutoverDigest !== expectedCutoverDigest)
+                        throw new LocalStoreError('stale-revision');
+                    // Journal bytes seen with S alone can only be compared to the earlier paired witness.
+                    const record = currentDecisionRecord(await revalidate(view.state, view.journal()));
+                    const decision = parseReconciliationDecision(record);
+                    const manifest = await view.state.read(actionAllowanceKind, taskManifestId);
+                    if (!manifest)
+                        throw new LocalStoreError('corrupt-record');
+                    const { configuration, storeGeneration } = projectManifest(manifest, projectId, view.state.checksumFor);
+                    if (record.projectId !== projectId || decision.phase !== 'qualified' || decision.qualification.storeGeneration !== storeGeneration
+                        || decision.qualification.taskId !== taskStoreIdentity(configuration.task.id).taskId) {
+                        throw new LocalStoreError('invalid-record');
+                    }
+                    return record;
+                });
+                await verifyPaths();
+                const prior = await stateWriter.strictHistory.read(actionAllowanceKind, qualified.id);
+                if (prior) {
+                    if (computeSnapshotChecksum(prior) !== computeSnapshotChecksum(qualified))
+                        throw new LocalStoreError('stale-revision');
+                }
+                else {
+                    await stateWriter.create(qualified);
+                }
+                // Keep S through the real acquisition of A. A contended audit writer leaves revision 1 intact.
+                return audit.writer(async (replaceAudit) => {
+                    async function withDurableDecision(expected, work) {
+                        const observePaired = await snapshot(verifyCutover, isOwner);
+                        return observePaired(async (view) => {
+                            if (view.cutoverDigest !== expectedCutoverDigest)
+                                throw new LocalStoreError('stale-revision');
+                            const durable = await view.state.read(actionAllowanceKind, expected.id);
+                            if (!durable || computeSnapshotChecksum(durable) !== computeSnapshotChecksum(expected)) {
+                                throw new LocalStoreError('stale-revision');
+                            }
+                            return work(view, durable);
+                        });
+                    }
+                    const next = await withDurableDecision(qualified, async (view, durable) => {
+                        const plan = await planAppend(view, durable);
+                        if (plan === null)
+                            return 'audit-capacity-exhausted';
+                        const append = plan.appendBytes;
+                        if (append === null)
+                            return 'qualified';
+                        const journal = view.journal();
+                        if (!(append instanceof Uint8Array) || !append.byteLength || append.byteLength > maxBytes - journal.byteLength) {
+                            throw new LocalStoreError('invalid-record');
+                        }
+                        const bytes = Buffer.from(append);
+                        const updated = Buffer.concat([journal, bytes]);
+                        const line = readExecutionAuditBytes(updated, projectId).at(-1);
+                        if (!line || line.event.type !== 'reconciliation-decision-qualified' || line.event.id !== reconciliationEventId(durable.id)
+                            || line.event.subjectRef.kind !== 'artifact' || line.event.subjectRef.id !== durable.id || line.event.subjectRef.revision !== 1
+                            || !bytes.equals(Buffer.from(JSON.stringify(line) + '\n')))
+                            throw new LocalStoreError('invalid-record');
+                        return updated;
+                    });
+                    if (next === 'audit-capacity-exhausted')
+                        return next;
+                    if (next !== 'qualified') {
+                        await verifyPaths();
+                        await replaceAudit(auditPath, next);
+                    }
+                    if (!finalize)
+                        return 'qualified';
+                    const applied = await withDurableDecision(qualified, async (view, durable) => {
+                        const record = currentDecisionRecord(await finalize(view, durable));
+                        if (record.id !== durable.id || record.projectId !== durable.projectId || record.kind !== durable.kind
+                            || record.revision !== 2 || parseReconciliationDecision(record).phase !== 'applied') {
+                            throw new LocalStoreError('invalid-record');
+                        }
+                        return record;
+                    });
+                    await verifyPaths();
+                    await stateWriter.save(applied, 1);
+                    return withDurableDecision(applied, async (_view, durable) => durable);
+                }, pair);
+            }, pair);
+        },
         async exclusive(verifyCutover, work) {
             if (writerContext.getStore())
                 throw new LocalStoreError('locked');
