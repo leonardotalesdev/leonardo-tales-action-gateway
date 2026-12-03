@@ -8,11 +8,12 @@ import { createProtectedExecutionGateway, createTrustedExecutionGateway, parseSt
 import { approvalDecisionId, parseApprovalDecision, parseApprovalRequest, verifyOrderedApprovalHistory } from './gateway-approval.js';
 import { ExecutionGatewayError } from './gateway-contract.js';
 import { computeSnapshotChecksum as digest, currentDigestVersion } from './digest.js';
-import { actionAllowanceKind, copyLocalJson, localId, localObject, localTimestamp, openLocalAuditPort, openLocalRecordStore, canonicalGatewayPath, openProtectedTaskStore, LocalStoreError } from './local-store.js';
+import { actionAllowanceKind, copyLocalJson, localId, localObject, localTimestamp, openLocalAuditPort, openLocalRecordStore, canonicalGatewayPath, openProtectedTaskStore, readGatewayModeEvidence, LocalStoreError } from './local-store.js';
 import { projectProtectedAccounting } from './protected-accounting.js';
 import { protectOrdinaryStorage } from './protected-ordinary-storage.js';
 import { readExecutionAuditBytes } from './execution-audit.js';
 import { taskStoreIdentity } from './store-manifest.js';
+import { createTaskCutoverVerifier, readTaskStoreMode, recheckTaskStoreMode } from './store-promotion.js';
 import { hasReconciliationData, readReconciliationDecisions } from './reconciliation-decision.js';
 // Writer cleanup errors supersede this decision before it reaches the caller.
 class CapacityRefusal extends Error {
@@ -38,27 +39,49 @@ export async function createProtectedActionGateway(options, verifyCutover) {
     return createOrdinaryGateway(options, verifyCutover);
 }
 async function createOrdinaryGateway(options, verifyCutover) {
-    const { directory, approverId, review, timeoutMs = 10_000, now = () => new Date().toISOString() } = options;
+    const { directory, approverId, review, legacyDigestLocale, requireL1 = false, timeoutMs = 10_000, now = () => new Date().toISOString() } = options;
     const task = copyLocalJson(options.task);
     const { id: action, revision, amount: measure, execute: handler } = options.tool;
-    if (!canonicalGatewayPath(directory)
+    if (!canonicalGatewayPath(directory) || typeof requireL1 !== 'boolean'
         || !localId(task.id) || !localId(task.unit) || !positiveInteger(task.cap) || !localTimestamp(task.expiresAt)
         || !localId(approverId) || !localId(action) || !/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(action)
         || !positiveInteger(revision) || !positiveInteger(timeoutMs) || timeoutMs > 30_000
         || typeof measure !== 'function' || typeof handler !== 'function' || typeof review !== 'function')
         throw new Error('invalid-action-gateway-config');
     localObject(task, ['id', 'cap', 'unit', 'expiresAt']);
-    const stat = await lstat(directory);
-    if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0)
+    const stat = await lstat(directory).catch((error) => {
+        if (requireL1 && error.code === 'ENOENT')
+            return null;
+        throw error;
+    });
+    if (stat && (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0))
         throw new Error('unsafe-action-gateway-directory');
     const { projectId, taskId } = taskStoreIdentity(task.id);
     const manifest = { schemaVersion: 'action-allowance/v0.1', task, action, revision, approverId, timeoutMs };
-    const released = verifyCutover ? undefined : {
-        state: await openLocalRecordStore(join(directory, 'state'), projectId, { legacyDigestLocale: options.legacyDigestLocale }),
-        audit: await openLocalAuditPort(join(directory, 'audit'), projectId),
-    };
-    const protectedStorage = verifyCutover
-        ? protectOrdinaryStorage(await openProtectedTaskStore(directory, projectId, { legacyDigestLocale: options.legacyDigestLocale }), verifyCutover, options.legacyDigestLocale)
+    const readModeEvidence = () => readGatewayModeEvidence(directory, task.id, legacyDigestLocale);
+    const initial = verifyCutover ? undefined : await readModeEvidence();
+    let opened = initial && await readTaskStoreMode(task.id, initial.evidence, { requireL1 });
+    const verifyInstalled = verifyCutover ?? (opened?.mode === 'protected' ? createTaskCutoverVerifier(task.id, opened) : undefined);
+    const protectedLocale = verifyCutover ? legacyDigestLocale : initial?.legacyDigestLocale;
+    async function checkMode() {
+        if (opened)
+            await recheckTaskStoreMode(task.id, opened, (await readModeEvidence()).evidence);
+    }
+    async function openReleasedStorage() {
+        const state = await openLocalRecordStore(join(directory, 'state'), projectId, { legacyDigestLocale });
+        const audit = await openLocalAuditPort(join(directory, 'audit'), projectId);
+        // Includes the native kernel's approval, admission and result continuations.
+        function exclusive(work) {
+            return state.exclusive(async (port) => {
+                await checkMode();
+                return work(port);
+            });
+        }
+        return { state: { ...state, exclusive }, audit };
+    }
+    const released = verifyInstalled ? undefined : await openReleasedStorage();
+    const protectedStorage = verifyInstalled
+        ? protectOrdinaryStorage(await openProtectedTaskStore(directory, projectId, { legacyDigestLocale: protectedLocale }), verifyInstalled, protectedLocale)
         : undefined;
     const allowance = createTaskAllowance(projectId, taskId, task.cap, manifest);
     const agentRef = { id: 'action-gateway-host', revision: 1 };
@@ -230,8 +253,11 @@ async function createOrdinaryGateway(options, verifyCutover) {
         const before = await allowanceObservation(state);
         if (!before.hasReconciliation) {
             const result = await releasedReceipt(state, before.rows, undefined, key, override, replayed);
-            if (!(await allowanceObservation(state)).hasReconciliation)
+            if (!(await allowanceObservation(state)).hasReconciliation) {
+                // Released readers can inspect without taking S. Check the mode again before returning their projection.
+                await checkMode();
                 return result;
+            }
         }
         // A visible revision-2 rename may be uncertain until directory sync succeeds.
         return state.exclusive(async (writer) => {
@@ -252,6 +278,7 @@ async function createOrdinaryGateway(options, verifyCutover) {
         async inspect(operationKey) {
             if (!localId(operationKey))
                 throw new Error('invalid-operation-key');
+            await checkMode();
             if (released) {
                 const value = await allowance.read(released.state, operationKey);
                 await allowance.verifyManifest(released.state, value ? 'existing' : 'inspect');
@@ -265,6 +292,7 @@ async function createOrdinaryGateway(options, verifyCutover) {
             const input = copyLocalJson(supplied);
             if (Array.isArray(input))
                 throw new Error('invalid-action-intent');
+            await checkMode();
             // Task metadata and the logical identity are written with the same project writer as admission.
             const prepare = async (port, existing) => {
                 const digestVersion = existing?.digestVersion ?? currentDigestVersion;
@@ -302,6 +330,13 @@ async function createOrdinaryGateway(options, verifyCutover) {
             }) : await released.state.exclusive(async (port) => {
                 await lockedReconciliationView(port);
                 await allowance.verifyManifest(port, 'initialize');
+                if (opened?.mode === 'absent') {
+                    // Bind this handle to the R1 manifest it just created, while it still owns S.
+                    const installed = await readTaskStoreMode(task.id, (await readModeEvidence()).evidence);
+                    if (installed.mode !== 'legacy' || installed.storeGeneration !== null)
+                        throw new LocalStoreError('stale-revision');
+                    opened = installed;
+                }
                 return prepare(port, await allowance.read(port, operationKey));
             });
             const value = prepared.operation;
@@ -332,6 +367,7 @@ async function createOrdinaryGateway(options, verifyCutover) {
                 agent, approverIds: [approverId], approvalLifetimeMs: 300_000, adapterTimeoutMs: timeoutMs,
                 host: {
                     actorId: agentRef.id, now, scopeIsCurrent: () => true,
+                    beforeDispatch: opened ? checkMode : undefined,
                     actionIsInScope: (item) => item.id === operationId(value.key) && hash(item) === value.proposalDigest,
                     captureDecision: async (request) => {
                         if (!endorsed || !matches(request))
@@ -370,6 +406,7 @@ async function createOrdinaryGateway(options, verifyCutover) {
                     input: request.proposal.input.payload, amount: value.amount, unit: task.unit,
                     cap: task.cap, requestId: request.id, requestDigest, expiresAt: request.expiresAt });
                 let decision;
+                await checkMode();
                 try {
                     decision = await review(reviewRequest);
                 }

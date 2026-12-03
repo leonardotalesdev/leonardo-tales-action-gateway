@@ -1,7 +1,7 @@
 import { types } from 'node:util'
 
 export type LocalStoreErrorCode = 'invalid-record' | 'invalid-id' | 'unsafe-path' | 'locked'
-  | 'legacy-digest-locale-required' | 'already-exists' | 'stale-revision' | 'corrupt-record' | 'write-uncertain' | 'io-error'
+  | 'l1-activation-required' | 'legacy-digest-locale-required' | 'already-exists' | 'stale-revision' | 'corrupt-record' | 'write-uncertain' | 'io-error'
 export class LocalStoreError extends Error {
   readonly code: LocalStoreErrorCode
   constructor(code: LocalStoreErrorCode) { super(code); this.code = code }
@@ -17,6 +17,15 @@ export function rejectLocalProxy(value: unknown): void {
 
 /** Strict JSON boundary before hashing or writing a record. */
 export function copyLocalJson(value: unknown, depth = 0, budget = { nodes: 0 }): unknown {
+  return copyJsonValue(value, depth, budget, true)
+}
+
+/** Keep the key order of an embedded source envelope when taking an immutable copy. */
+export function copyLocalJsonInOrder(value: unknown): unknown {
+  return copyJsonValue(value, 0, { nodes: 0 }, false)
+}
+
+function copyJsonValue(value: unknown, depth: number, budget: { nodes: number }, sortKeys: boolean): unknown {
   if (++budget.nodes > 100_000 || depth > 32) throw new LocalStoreError('invalid-record')
   if (value === null || typeof value === 'boolean') return value
   if (typeof value === 'string' && value.length <= maxBytes) return value
@@ -32,7 +41,7 @@ export function copyLocalJson(value: unknown, depth = 0, budget = { nodes: 0 }):
     for (let i = 0; i < value.length; i++) {
       const descriptor = Object.getOwnPropertyDescriptor(value, String(i))
       if (!descriptor || !('value' in descriptor)) throw new LocalStoreError('invalid-record')
-      result.push(copyLocalJson(descriptor.value, depth + 1, budget))
+      result.push(copyJsonValue(descriptor.value, depth + 1, budget, sortKeys))
     }
     return Object.freeze(result)
   }
@@ -42,11 +51,12 @@ export function copyLocalJson(value: unknown, depth = 0, budget = { nodes: 0 }):
   const result: Record<string, unknown> = Object.create(null)
   const keys = Reflect.ownKeys(value)
   if (keys.some((key) => typeof key !== 'string')) throw new LocalStoreError('invalid-record')
-  for (const key of (keys as string[]).sort()) {
+  if (sortKeys) keys.sort()
+  for (const key of keys as string[]) {
     if (['__proto__', 'constructor', 'prototype'].includes(key)) throw new LocalStoreError('invalid-record')
     const descriptor = Object.getOwnPropertyDescriptor(value, key)
     if (!descriptor || !('value' in descriptor)) throw new LocalStoreError('invalid-record')
-    result[key] = copyLocalJson(descriptor.value, depth + 1, budget)
+    result[key] = copyJsonValue(descriptor.value, depth + 1, budget, sortKeys)
   }
   return Object.freeze(result)
 }

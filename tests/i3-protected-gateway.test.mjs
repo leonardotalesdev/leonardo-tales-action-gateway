@@ -683,9 +683,9 @@ test('I3 gives Task limit precedence after approved history with no ordinary cap
 test('released R1 and R2 stores retain ordinary execution and omit the I3 plan', async (t) => {
   const root = await workspace(t)
   const options = config(root)
-  const gateway = await createActionGateway(options)
   for (const [intent, version] of [[first, 1], [second, 2]]) {
     if (version === 2) await promoteTaskStore(root, options.task.id)
+    const gateway = await createActionGateway(options)
     assert.equal((await gateway.execute(intent)).decision, 'EXECUTED')
     const operation = await allowanceRecord(root, intent)
     assert.equal(operation.payload.phase, 'held')

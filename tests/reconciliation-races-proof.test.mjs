@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { lstat } from 'node:fs/promises'
 import test from 'node:test'
+import { createActionGateway } from '../dist/index.js'
 import { first, persistedFiles, records } from './fixture.mjs'
 import { makeQualification } from './reconciliation-decision-fixture.mjs'
 import {
-  allowance, assertDecision, assertEntries, assertOnlyDecisionAndEventChanged, prepareAmbiguous, proofRequest, proofScope, proofTimeout, writerPath,
+  allowance, assertDecision, assertEntries, assertOnlyDecisionAndEventChanged, copyActivatedScope, prepareAmbiguous,
+  proofConfig, proofRequest, proofScope, proofTimeout, writerPath,
 } from './reconciliation-process-proof-fixture.mjs'
 
 const effect = 'confirmed-effect'
@@ -46,9 +48,8 @@ const races = [
   ['different requests for the same attempt', [effect, effect], otherRequest],
 ]
 
-async function proveRace(scope, outcomes, rivalRequest) {
+async function proveRace(scope, { gateway, subject, generation }, manifestRevision, outcomes, rivalRequest) {
   const { root } = scope
-  const { gateway, subject, generation } = await prepareAmbiguous(scope)
   const original = await persistedFiles(root)
   const stateLock = await writerPath(root)
   const auditLock = await writerPath(root, 'audit')
@@ -56,9 +57,12 @@ async function proveRace(scope, outcomes, rivalRequest) {
   assert.equal(rows.length, 2, 'the manifest and original operation are the only initial allowance rows')
   const manifest = rows.find(({ id }) => id === 'task-allowance')
   const operation = rows.find(({ payload }) => payload.key === first.operationKey)
-  assert.equal(manifest.payload.storeGeneration, generation)
+  assert.equal(manifest.revision, manifestRevision)
+  const r2 = manifestRevision === 2 ? manifest : manifest.payload.sourceManifest.record
+  assert.equal(r2.revision, 2)
+  assert.equal(r2.payload.storeGeneration, generation)
   assert.equal(operation.payload.phase, 'held')
-  const { cap } = manifest.payload.sourceManifest.record.payload.task
+  const { cap } = r2.payload.sourceManifest.record.payload.task
   const { amount } = operation.payload
   assert.deepEqual([cap, amount], [10, 4])
   const held = [amount, 0, cap - amount]
@@ -78,7 +82,8 @@ async function proveRace(scope, outcomes, rivalRequest) {
   }
   assert.ok(contenders.every(({ worker }) => Number.isInteger(worker.pid) && worker.pid !== process.pid))
   assert.equal(new Set(contenders.map(({ worker }) => worker.pid)).size, outcomes.length)
-  await assertDecision(root, { revision: 0, eventCount: 0 })
+  await assertDecision(root, { manifestRevision, revision: 0, eventCount: 0 })
+  for (const path of [stateLock, auditLock]) await assert.rejects(lstat(path), { code: 'ENOENT' })
   assert.deepEqual(await persistedFiles(root), original)
 
   const epoch = 1
@@ -94,9 +99,9 @@ async function proveRace(scope, outcomes, rivalRequest) {
   assert.ok(lock.isFile())
   assert.equal(lock.mode & 0o777, 0o600)
   await assert.rejects(lstat(auditLock), { code: 'ENOENT' })
-  // No reconciliation row exists yet. An inspection can still see the old hold,
-  // while a normal execute must acquire the real state writer and fail busy.
-  assert.deepEqual(await allowance(gateway), held)
+  // R2 can inspect this prefix. Protected inspection requires a fresh writer pair.
+  if (manifestRevision === 2) assert.deepEqual(await allowance(gateway), held)
+  else await assert.rejects(gateway.inspect(first.operationKey), { code: 'locked' })
   await assert.rejects(gateway.execute(first), { code: 'locked' })
   for (const contender of contenders) {
     if (contender === winner) continue
@@ -108,7 +113,7 @@ async function proveRace(scope, outcomes, rivalRequest) {
   }
   const stillHeld = await lstat(stateLock)
   assert.deepEqual([stillHeld.dev, stillHeld.ino], [lock.dev, lock.ino])
-  await assertDecision(root, { revision: 0, eventCount: 0 })
+  await assertDecision(root, { manifestRevision, revision: 0, eventCount: 0 })
   winner.worker.releaseWriter()
   assert.deepEqual(await winner.worker.result(), {
     receipt: receiptFor('applied', winner.request, winner.outcome),
@@ -116,7 +121,7 @@ async function proveRace(scope, outcomes, rivalRequest) {
   })
   await assert.rejects(lstat(stateLock), { code: 'ENOENT' })
   await assert.rejects(lstat(auditLock), { code: 'ENOENT' })
-  await assertDecision(root, { revision: 2, eventCount: 1, qualification: winner.qualification })
+  await assertDecision(root, { manifestRevision, revision: 2, eventCount: 1, qualification: winner.qualification })
 
   const totals = winner.outcome === effect ? [0, amount, cap - amount] : [0, 0, cap]
   assert.deepEqual(await allowance(gateway), totals)
@@ -147,10 +152,10 @@ async function proveRace(scope, outcomes, rivalRequest) {
 for (const [name, outcomes, rivalRequest = proofRequest] of races) {
   test(`R5 common release contends at the real application writer for ${name}`, { timeout: proofTimeout }, async (t) => {
     const scope = await proofScope(t)
-    try {
-      await proveRace(scope, outcomes, rivalRequest)
-    } finally {
-      await scope.close()
-    }
+    const source = await prepareAmbiguous(scope)
+    const enabled = await copyActivatedScope(t, scope, source.generation)
+    const gateway = await createActionGateway(proofConfig(enabled))
+    await t.test('R2', () => proveRace(scope, source, 2, outcomes, rivalRequest))
+    await t.test('after L1 cutover', () => proveRace(enabled, { ...source, gateway }, 3, outcomes, rivalRequest))
   })
 }

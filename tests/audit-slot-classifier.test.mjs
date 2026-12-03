@@ -80,7 +80,7 @@ async function nativeSuccess(t) {
   const gateway = await createActionGateway(config(root))
   assert.partialDeepStrictEqual(await gateway.execute(first), { decision: 'EXECUTED', settled: 4, held: 0 })
   const generation = await promoteTaskStore(root, config(root).task.id)
-  return { gateway, root, generation }
+  return { gateway: await createActionGateway(config(root)), root, generation }
 }
 
 function sameOwnerEvent(event, type, observationCode) {

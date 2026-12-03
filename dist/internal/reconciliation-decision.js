@@ -228,7 +228,7 @@ async function verifyAllowance(port, allowance, decisions, rows) {
         refuse('corrupt-record');
     }
 }
-export function createReconciliationDecisionKernel({ store, now }) {
+export function createReconciliationDecisionKernel({ store, now, checkMode }) {
     if (!isPairedReconciliationStore(store) || typeof now !== 'function')
         refuse('invalid-qualification');
     const { projectId, state, audit } = store;
@@ -251,6 +251,7 @@ export function createReconciliationDecisionKernel({ store, now }) {
     }
     async function validateStore(originalTaskId) {
         return state.exclusive(async (port) => {
+            await checkMode?.();
             const row = await port.read(actionAllowanceKind, taskManifestId);
             if (!row) {
                 for (const kind of [actionAllowanceKind, 'tasks', 'runs', 'execution', 'proposals',
@@ -272,6 +273,7 @@ export function createReconciliationDecisionKernel({ store, now }) {
     }
     async function observe(request) {
         return state.exclusive(async (port) => {
+            await checkMode?.();
             const manifest = await readManifest(port, projectId);
             if (manifest.storeGeneration === null)
                 refuse('promotion-required');
@@ -311,6 +313,7 @@ export function createReconciliationDecisionKernel({ store, now }) {
         if (!q)
             refuse('invalid-qualification');
         return state.exclusive(async (port) => {
+            await checkMode?.();
             const manifest = await readManifest(port, projectId);
             if (manifest.storeGeneration === null)
                 refuse('promotion-required');

@@ -52,6 +52,8 @@ export type GatewayAction = Readonly<{ definition: ActionDefinition; profile: Ac
 export type TrustedGatewayHost = Readonly<{
   actorId: string
   now(): string
+  /** Recheck the ordinary handle after writer exit and before the final synchronous authority checks. */
+  beforeDispatch?(): Promise<void>
   /** Current native scope/revocation fact, not a model-authored permission decision. */
   scopeIsCurrent(scope: GatewayScope): boolean
   /** Native target/data-scope fact. Structural proposal validity alone does not establish it. */

@@ -10,7 +10,7 @@ export declare function parseApprovalRequest(value: unknown, binding: ExactActio
 export declare function parseApprovalDecision(value: unknown, request: ExactApprovalRequest, hash: SnapshotChecksum): ExactApprovalDecision;
 export declare function nativeAuditEvent(proposal: ActionProposal, type: ExecutionAuditEvent['type'], code: string, occurredAt: string, actorId?: string): ExecutionAuditEvent;
 /** Check the approval anchors on a protected view, including lawful incomplete prefixes. */
-export declare function verifyOrderedApprovalHistory(proposal: ActionProposal, run: Run, request: ExactApprovalRequest | null, decision: ExactApprovalDecision | null, events: readonly ExecutionAuditEnvelope[], approverId: string): {
+export declare function verifyOrderedApprovalHistory(proposal: ActionProposal, run: Run, request: ExactApprovalRequest | null, decision: ExactApprovalDecision | null, events: readonly ExecutionAuditEnvelope[], approverId: string, inheritedJournalLength?: number): {
     requestAnchored: boolean;
     approvalComplete: boolean;
 };

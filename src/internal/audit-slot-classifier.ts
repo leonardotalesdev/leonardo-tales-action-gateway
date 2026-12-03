@@ -4,7 +4,7 @@ import { computeSnapshotChecksum as digest, type SnapshotChecksum } from './dige
 import { auditJournalByteLimit, ExecutionAuditError, readExecutionAuditBytes, type ExecutionAuditEnvelope, type ExecutionAuditEvent } from './execution-audit.js'
 import { parseAttempt, parseStoredProposal } from './execution-gateway.js'
 import { executionStateIdentity, validateExecutionState, type ExecutionState } from './execution-state.js'
-import { approvalDecisionId, parseApprovalDecision, parseApprovalRequest } from './gateway-approval.js'
+import { approvalDecisionId, parseApprovalDecision, parseApprovalRequest, verifyOrderedApprovalHistory } from './gateway-approval.js'
 import type { ExactActionBinding, ExactApprovalDecision, ExactApprovalRequest } from './gateway-contract.js'
 import { policyInput } from './gateway-policy.js'
 import { actionAllowanceKind, copyLocalJson, LocalStoreError, localObject, taskManifestId, type LocalRecord, type LocalRecordPort } from './local-store.js'
@@ -15,7 +15,7 @@ import { projectManifest, taskStoreIdentity } from './store-manifest.js'
 import type { Run, RunEvent } from './task-run.js'
 import { restoreRun, restoreTask } from './task-run-store.js'
 
-type StateReader = Pick<LocalRecordPort, 'read' | 'list' | 'checksumFor'>
+type StateReader = Pick<LocalRecordPort, 'list' | 'checksumFor'>
 type Configuration = ReturnType<typeof projectManifest>['configuration']
 type Attempt = ReturnType<typeof parseAttempt>
 type Proposal = ReturnType<typeof parseStoredProposal>['proposal']
@@ -197,7 +197,7 @@ function attachOwnerRecords(owner: Owner, view: ReturnType<typeof snapshot>, con
   requireEvidence(!owner.attempt || owner.execution)
 }
 
-function readOwners(view: ReturnType<typeof snapshot>, configuration: Configuration, projectId: string, inheritedHeld: ReadonlySet<string>) {
+function readOwners(view: ReturnType<typeof snapshot>, configuration: Configuration, projectId: string) {
   const { taskId } = taskStoreIdentity(configuration.task.id)
   const parse = operationReader(projectId, taskId, configuration)
   const taskRow = view.find('tasks', taskId)
@@ -232,11 +232,58 @@ function readOwners(view: ReturnType<typeof snapshot>, configuration: Configurat
       byIdentity.add(executionIdentity)
     }
   }
-  requireEvidence(unmarkedHeld.size === inheritedHeld.size && [...unmarkedHeld].every((id) => inheritedHeld.has(id)))
   for (const kind of ['proposals', 'approval-requests', 'approval-decisions', 'execution', 'gateway-attempts']) {
     requireEvidence(view.entries(kind).every((row) => linked.has(row)))
   }
-  return { owners, parse }
+  return { owners, parse, unmarkedHeld }
+}
+
+type TerminalHistory = Readonly<{ journal: readonly ExecutionAuditEnvelope[]; storeGeneration: string }>
+
+/** Select physical holds from verified owners. A terminal preflight also supplies the R2 journal. */
+export async function readInheritedHeldIds(state: StateReader, projectId: string, configuration: Configuration,
+  terminalHistory?: TerminalHistory) {
+  const records = await Promise.all(collections.map((kind) => state.list(kind)))
+  const view = snapshot(state, projectId, records)
+  const { owners, unmarkedHeld } = readOwners(view, configuration, projectId)
+  if (terminalHistory) verifyInheritedTerminals(view, owners, taskStoreIdentity(configuration.task.id).taskId, terminalHistory)
+  return unmarkedHeld
+}
+
+function verifyInheritedTerminals(view: ReturnType<typeof snapshot>, owners: ReadonlyMap<string, Owner>, taskId: string,
+  { journal, storeGeneration }: TerminalHistory) {
+  const qualifications = attachDecisions(view.entries(actionAllowanceKind), owners, storeGeneration)
+  attachJournal(owners, journal, journal.length, qualifications, taskId)
+  for (const owner of owners.values()) {
+    if (!owner.marked && owner.operation.phase === 'held') verifyInheritedWitness(owner, view)
+  }
+}
+
+function hasNativeTerminalRecord(owner: Owner) {
+  return owner.attempt?.value.phase === 'closed' || owner.execution?.status === 'executed' || owner.execution?.status === 'failed'
+}
+
+function inheritedWitness(owner?: Owner) {
+  return owner && !owner.marked && (hasNativeTerminalRecord(owner) || owner.reconciliation !== undefined)
+}
+
+function verifyInheritedWitness(owner: Owner, view: ReturnType<typeof snapshot>) {
+  const attempt = owner.attempt
+  const confirmedLine = owner.observations.some((entry) => matchesObservation(entry, 'execution-result-recorded', 'confirmed-success')
+    || matchesObservation(entry, 'execution-result-recorded', 'confirmed-failure'))
+  if (hasNativeTerminalRecord(owner) || confirmedLine) {
+    nativeSpending(owner, view.checksumFor(owner.operation.digestVersion))
+    // A confirmed observation can precede closure. Only the original closed attempt can change the inherited balance.
+    if (attempt?.value.phase !== 'closed') return
+    const result = attempt.value.result
+    if (result?.status === 'confirmed-success' || (result?.status === 'confirmed-failure' && result.effect === 'not-performed')) {
+      return attempt.record.id
+    }
+  } else if (owner.qualification) {
+    const result = owner.observations.at(-1)
+    requireEvidence(result && matchesObservation(result, 'execution-result-recorded', 'execution-unknown')
+      && result.sequence < owner.qualification.sequence)
+  }
 }
 
 function attachJournal(owners: ReadonlyMap<string, Owner>, journal: readonly ExecutionAuditEnvelope[], inheritedJournalLength: number,
@@ -260,6 +307,10 @@ function attachJournal(owners: ReadonlyMap<string, Owner>, journal: readonly Exe
     const ownerById = byEventId.get(event.id)
     const ownerBySubject = kind === 'proposal' ? owners.get(id) : undefined
     if (sequence <= inheritedJournalLength && !ownerById?.marked && !ownerBySubject?.marked) {
+      if (inheritedWitness(ownerById) || inheritedWitness(ownerBySubject)) {
+        requireEvidence(ownerById && ownerById === ownerBySubject)
+        verifyNativeObservation(ownerById, event)
+      }
       if (ownerById && ownerById === ownerBySubject) ownerById.observations.push(entry)
       continue
     }
@@ -278,6 +329,11 @@ function attachJournal(owners: ReadonlyMap<string, Owner>, journal: readonly Exe
     }
     owner.observations.push(entry)
   }
+}
+
+function verifyNativeObservation(owner: Owner, event: ExecutionAuditEvent) {
+  validateAuditCapacityEvent(event)
+  requireEvidence(event.runId === owner.run.id && (event.type !== 'approval-recorded' || event.actorId === owner.decision?.approverId))
 }
 
 function attachDecisions(rows: readonly LocalRecord[], owners: ReadonlyMap<string, Owner>, storeGeneration: string) {
@@ -426,10 +482,10 @@ function verifyConfirmed(owner: Owner, event: ExecutionAuditEvent, authority: Ex
   } else {
     requireEvidence(recorded.type === 'fail')
   }
-  if (owner.marked && attempt.value.phase === 'closed') {
+  if (attempt.value.phase === 'closed') {
     const blockId = `block-${hash(binding)}`
-    requireEvidence(!run.appliedEvents.some((item) => item.type === 'block' && item.id === blockId
-      && same(item.actionRef, binding.proposalRef)))
+    requireEvidence(!run.appliedEvents.some((item) => item.type === 'block'
+      && (item.id === blockId || same(item.actionRef, binding.proposalRef))))
   }
   requireEvidence(recorded.occurredAt >= execution.updatedAt && event.occurredAt >= recorded.occurredAt)
 }
@@ -489,8 +545,19 @@ function slot(line: ExecutionAuditEnvelope | undefined, terminal: Terminal): Slo
  * Keep that view and the resulting operations map private throughout verified pricing.
  * TypeScript's ReadonlyMap provides no runtime immutability guarantee.
  */
-export async function classifyAuditSlots({ state, journal, projectId, storeGeneration, inheritedHeld = new Set<string>(),
-  inheritedJournalLength = 0 }: ClassifierInput): Promise<Readonly<{ operations: ReadonlyMap<string, OperationSlots>; outstandingBytes: number }>> {
+export async function classifyAuditSlots({ inheritedHeld = new Set<string>(), ...input }: ClassifierInput):
+  Promise<Readonly<{ operations: ReadonlyMap<string, OperationSlots>; outstandingBytes: number; nativeExecutions: ReadonlySet<string> }>> {
+  return (await inspectAuditSlots(input, inheritedHeld)).slots
+}
+
+/** Discover the physical inherited set for commitment verification, with the real cut between historical and protected events. */
+export async function readCutoverAuditHistory(input: Omit<ClassifierInput, 'inheritedHeld'>) {
+  const { unmarkedHeld, envelopes } = await inspectAuditSlots(input)
+  return { members: unmarkedHeld, journal: envelopes }
+}
+
+async function inspectAuditSlots({ state, journal, projectId, storeGeneration, inheritedJournalLength = 0 }:
+  Omit<ClassifierInput, 'inheritedHeld'>, verifiedMembership?: ReadonlySet<string>) {
   if (journal.byteLength > auditJournalByteLimit) throw new ExecutionAuditError('corrupt-audit')
   const journalSnapshot = Buffer.from(journal)
   const envelopes = readExecutionAuditBytes(journalSnapshot, projectId)
@@ -508,25 +575,37 @@ export async function classifyAuditSlots({ state, journal, projectId, storeGener
     requireEvidence(manifest)
     const { configuration, storeGeneration: manifestGeneration } = projectManifest(manifest, projectId, view.checksumFor)
     requireEvidence(manifestGeneration === storeGeneration)
-    const { owners, parse } = readOwners(view, configuration, projectId, inheritedHeld)
+    const { owners, parse, unmarkedHeld } = readOwners(view, configuration, projectId)
+    const verifyingCutover = verifiedMembership === undefined
+    if (verifiedMembership) {
+      requireEvidence(unmarkedHeld.size === verifiedMembership.size && [...unmarkedHeld].every((id) => verifiedMembership.has(id)))
+    }
     const qualifications = attachDecisions(view.entries(actionAllowanceKind), owners, storeGeneration)
     attachJournal(owners, envelopes, inheritedJournalLength, qualifications, taskStoreIdentity(configuration.task.id).taskId)
 
     const operations = new Map<string, OperationSlots>()
+    const nativeExecutions = new Set<string>()
     let outstandingBytes = 0
     for (const [id, owner] of owners) {
+      if (unmarkedHeld.has(id)) {
+        const execution = verifyInheritedWitness(owner, view)
+        if (execution) nativeExecutions.add(execution)
+      }
+      if (verifyingCutover && owner.operation.phase !== 'held' && owner.proposal
+        && owner.observations.some(({ sequence }) => sequence > inheritedJournalLength)) {
+        verifyOrderedApprovalHistory(owner.proposal, owner.run, owner.request ?? null, owner.decision ?? null, envelopes,
+          configuration.approverId, inheritedJournalLength)
+      }
       const native = owner.marked ? nativeSpending(owner, view.checksumFor(owner.operation.digestVersion)) : undefined
       if (!owner.marked && owner.operation.phase === 'held' && owner.observations.some(({ sequence }) => sequence > inheritedJournalLength)) {
-        for (const { event } of owner.observations) {
-          validateAuditCapacityEvent(event)
-          requireEvidence(event.runId === owner.run.id && (event.type !== 'approval-recorded' || event.actorId === owner.decision?.approverId))
-        }
+        for (const { event } of owner.observations) verifyNativeObservation(owner, event)
         nativeSpending(owner, view.checksumFor(owner.operation.digestVersion))
       }
       await verifyReconciliation(owner, view, history, parse, native?.resultEntry)
       if (!native) continue
       const terminal = owner.reconciliation?.payload.phase === 'applied' ? 'reconciliation'
         : owner.attempt?.value.phase === 'closed' ? 'native' : null
+      if (terminal === 'native') nativeExecutions.add(owner.attempt!.record.id)
       const slots = Object.freeze({ result: slot(native.resultEntry, terminal), interruption: slot(native.interruptionEntry, terminal),
         qualification: slot(owner.qualification, terminal), terminal })
       for (const name of Object.keys(auditCapacitySlots) as (keyof typeof auditCapacitySlots)[]) {
@@ -535,7 +614,7 @@ export async function classifyAuditSlots({ state, journal, projectId, storeGener
       operations.set(id, slots)
     }
     verifyAuditCapacity(journalSnapshot.byteLength, outstandingBytes)
-    return Object.freeze({ operations, outstandingBytes })
+    return { slots: Object.freeze({ operations, outstandingBytes, nativeExecutions }), unmarkedHeld, envelopes }
   } catch (error) {
     if (error instanceof LocalStoreError && ['corrupt-record', 'legacy-digest-locale-required'].includes(error.code)) throw error
     throw new LocalStoreError('corrupt-record')

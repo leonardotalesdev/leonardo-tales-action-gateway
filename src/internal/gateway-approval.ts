@@ -68,7 +68,8 @@ export function nativeAuditEvent(proposal: ActionProposal, type: ExecutionAuditE
 
 /** Check the approval anchors on a protected view, including lawful incomplete prefixes. */
 export function verifyOrderedApprovalHistory(proposal: ActionProposal, run: Run, request: ExactApprovalRequest | null,
-  decision: ExactApprovalDecision | null, events: readonly ExecutionAuditEnvelope[], approverId: string) {
+  decision: ExactApprovalDecision | null, events: readonly ExecutionAuditEnvelope[], approverId: string,
+  inheritedJournalLength?: number) {
   const corrupt = () => { throw new LocalStoreError('corrupt-record') }
   if (decision && (!request || decision.approverId !== approverId)) corrupt()
 
@@ -101,12 +102,15 @@ export function verifyOrderedApprovalHistory(proposal: ActionProposal, run: Run,
   const ownerIds = new Set(proposalAuditCodes.map(([type, code]) => nativeAuditIdentity(proposal, type, code)))
   let requestAnchored = false
   let decisionAnchored = false
-  for (const { event } of events) {
+  for (const { event, sequence } of events) {
     if (!ownerIds.has(event.id) && !(event.subjectRef.kind === 'proposal' && event.subjectRef.id === proposal.id)) continue
+    const afterCut = inheritedJournalLength !== undefined && sequence > inheritedJournalLength
     if (requestEvent && computeSnapshotChecksum(event) === computeSnapshotChecksum(requestEvent)
       && !requestAnchored && !decisionAnchored) {
+      if (afterCut && !waited) corrupt()
       requestAnchored = true
     } else if (decisionEvent && computeSnapshotChecksum(event) === computeSnapshotChecksum(decisionEvent) && !decisionAnchored) {
+      if (afterCut && (!requestAnchored || !waited || !resolved)) corrupt()
       decisionAnchored = true
     } else {
       corrupt()

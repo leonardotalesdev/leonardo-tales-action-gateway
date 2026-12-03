@@ -1,6 +1,5 @@
 import { createTaskAllowance, operationId } from './action-allowance.js';
 import { classifyAuditSlots } from './audit-slot-classifier.js';
-import { readClosedExecution } from './execution-gateway.js';
 import { actionAllowanceKind, isProtectedTaskStore, localId, LocalStoreError, taskManifestId } from './local-store.js';
 import { isReconciliationRecordId, parseReconciliationDecision } from './reconciliation-record.js';
 import { projectManifest, taskStoreIdentity } from './store-manifest.js';
@@ -25,14 +24,13 @@ export async function projectProtectedAccounting(view, projectId, operationKey) 
     const { configuration, storeGeneration } = projectManifest(manifest, projectId, state.checksumFor);
     if (storeGeneration === null)
         throw new LocalStoreError('corrupt-record');
-    const { operations, outstandingBytes } = await classifyAuditSlots({
+    const { operations, outstandingBytes, nativeExecutions } = await classifyAuditSlots({
         state, journal, projectId, storeGeneration, inheritedHeld, inheritedJournalLength,
     });
     const { taskId } = taskStoreIdentity(configuration.task.id);
     const allowance = createTaskAllowance(projectId, taskId, configuration.task.cap, configuration);
     const rows = [];
     const decisions = new Map();
-    const nativeExecutions = new Set();
     for (const row of await state.list(actionAllowanceKind)) {
         if (row.id === taskManifestId) {
             rows.push(row);
@@ -53,24 +51,12 @@ export async function projectProtectedAccounting(view, projectId, operationKey) 
             const { auditCapacityPlan: _, ...payload } = row.payload;
             accountingRow = { ...row, payload };
         }
-        const operation = allowance.parseOperation(accountingRow);
-        if (slots?.terminal === 'native') {
-            nativeExecutions.add(operation.binding.executionId);
-        }
-        else if (inheritedHeld.has(row.id) && operation.binding) {
-            const closed = await readClosedExecution(state, operation.binding, operation.digestVersion);
-            // Inherited holds carry no I1 slot proof of native closure. A future
-            // cutover verifier must establish the historical terminal disposition
-            // before this path can surface settlement or a confirmed release.
-            if (closed?.status === 'confirmed-success' || (closed?.status === 'confirmed-failure' && closed.effect === 'not-performed')) {
-                throw new LocalStoreError('corrupt-record');
-            }
-        }
         rows.push(accountingRow);
     }
     const accountingState = {
         ...state,
         read(kind, id) {
+            // The existing allowance reader can see only the native outcomes proved on this scoped view.
             if (kind === 'gateway-attempts' && !nativeExecutions.has(id))
                 return Promise.resolve(null);
             return state.read(kind, id);

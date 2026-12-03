@@ -1,4 +1,4 @@
-export type LocalStoreErrorCode = 'invalid-record' | 'invalid-id' | 'unsafe-path' | 'locked' | 'legacy-digest-locale-required' | 'already-exists' | 'stale-revision' | 'corrupt-record' | 'write-uncertain' | 'io-error';
+export type LocalStoreErrorCode = 'invalid-record' | 'invalid-id' | 'unsafe-path' | 'locked' | 'l1-activation-required' | 'legacy-digest-locale-required' | 'already-exists' | 'stale-revision' | 'corrupt-record' | 'write-uncertain' | 'io-error';
 export declare class LocalStoreError extends Error {
     readonly code: LocalStoreErrorCode;
     constructor(code: LocalStoreErrorCode);
@@ -16,3 +16,5 @@ export declare function rejectLocalProxy(value: unknown): void;
 export declare function copyLocalJson(value: unknown, depth?: number, budget?: {
     nodes: number;
 }): unknown;
+/** Keep the key order of an embedded source envelope when taking an immutable copy. */
+export declare function copyLocalJsonInOrder(value: unknown): unknown;

@@ -10,6 +10,13 @@ export function rejectLocalProxy(value) {
 }
 /** Strict JSON boundary before hashing or writing a record. */
 export function copyLocalJson(value, depth = 0, budget = { nodes: 0 }) {
+    return copyJsonValue(value, depth, budget, true);
+}
+/** Keep the key order of an embedded source envelope when taking an immutable copy. */
+export function copyLocalJsonInOrder(value) {
+    return copyJsonValue(value, 0, { nodes: 0 }, false);
+}
+function copyJsonValue(value, depth, budget, sortKeys) {
     if (++budget.nodes > 100_000 || depth > 32)
         throw new LocalStoreError('invalid-record');
     if (value === null || typeof value === 'boolean')
@@ -32,7 +39,7 @@ export function copyLocalJson(value, depth = 0, budget = { nodes: 0 }) {
             const descriptor = Object.getOwnPropertyDescriptor(value, String(i));
             if (!descriptor || !('value' in descriptor))
                 throw new LocalStoreError('invalid-record');
-            result.push(copyLocalJson(descriptor.value, depth + 1, budget));
+            result.push(copyJsonValue(descriptor.value, depth + 1, budget, sortKeys));
         }
         return Object.freeze(result);
     }
@@ -43,13 +50,15 @@ export function copyLocalJson(value, depth = 0, budget = { nodes: 0 }) {
     const keys = Reflect.ownKeys(value);
     if (keys.some((key) => typeof key !== 'string'))
         throw new LocalStoreError('invalid-record');
-    for (const key of keys.sort()) {
+    if (sortKeys)
+        keys.sort();
+    for (const key of keys) {
         if (['__proto__', 'constructor', 'prototype'].includes(key))
             throw new LocalStoreError('invalid-record');
         const descriptor = Object.getOwnPropertyDescriptor(value, key);
         if (!descriptor || !('value' in descriptor))
             throw new LocalStoreError('invalid-record');
-        result[key] = copyLocalJson(descriptor.value, depth + 1, budget);
+        result[key] = copyJsonValue(descriptor.value, depth + 1, budget, sortKeys);
     }
     return Object.freeze(result);
 }

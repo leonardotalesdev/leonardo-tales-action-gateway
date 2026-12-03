@@ -150,8 +150,9 @@ test('R5 offline promotion of a crashed reserved attempt keeps public reconcilia
 
     await assertColdRefusal(scope, { request: proofRequest }, 'ineligible')
     await assertDecision(root, { revision: 0, eventCount: 0 })
-    assert.deepEqual(await allowance(gateway), [4, 0, 6])
-    assert.partialDeepStrictEqual(await gateway.execute(first), { decision: 'UNKNOWN', replayed: true })
+    const reopened = await createActionGateway(options)
+    assert.deepEqual(await allowance(reopened), [4, 0, 6])
+    assert.partialDeepStrictEqual(await reopened.execute(first), { decision: 'UNKNOWN', replayed: true })
     assert.equal(await readFile(handlerEntries, 'utf8'), '4\n')
     assert.deepEqual(await persistedFiles(root), promoted)
   } finally {
@@ -184,7 +185,8 @@ test('R5 promoted Swedish legacy history uses a discriminating explicit locale a
       await mkdir(dirname(path), { recursive: true, mode: 0o700 })
       await writeFile(path, contents, { mode: 0o600 })
     }
-    const gateway = await createActionGateway({ ...proofConfig(scope), legacyDigestLocale: historicalLocale })
+    const options = { ...proofConfig(scope), legacyDigestLocale: historicalLocale }
+    const gateway = await createActionGateway(options)
     const intent = legacyIntent(second)
     assert.equal((await gateway.execute(intent)).decision, 'UNKNOWN')
     const generation = await promoteOffline(root, historicalLocale)
@@ -207,7 +209,7 @@ test('R5 promoted Swedish legacy history uses a discriminating explicit locale a
     const priorAttempt = (await records(root, 'gateway-attempts')).find(({ envelope }) => envelope.record.id === binding.executionId)
     assert.equal(priorAttempt.envelope.record.payload.phase, 'closed')
     assert.equal(priorAttempt.envelope.record.payload.result.status, 'confirmed-success')
-    await assertLocaleConsistentApply(scope, { gateway, subject, qualification, generation, intent }, {
+    await assertLocaleConsistentApply(scope, { gateway: await createActionGateway(options), subject, qualification, generation, intent }, {
       legacyDigestLocale: historicalLocale,
     }, { previousSettlement: amount, before: [3, 4, 3], after: [0, 7, 3] })
     // The checked-in release fixture already has a terminal first operation. Only second dispatches here.

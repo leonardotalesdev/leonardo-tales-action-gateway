@@ -44,9 +44,10 @@ type ApplyDisposition = Readonly<{
     status: 'applied' | 'replayed';
     record: ReconciliationRecord;
 }>;
-export declare function createReconciliationDecisionKernel({ store, now }: Readonly<{
+export declare function createReconciliationDecisionKernel({ store, now, checkMode }: Readonly<{
     store: PairedReconciliationStore;
     now: () => string;
+    checkMode?: () => Promise<void>;
 }>): Readonly<{
     validateStore: (originalTaskId: string) => Promise<string>;
     observe: (request: ObservationRequest) => Promise<Observation>;

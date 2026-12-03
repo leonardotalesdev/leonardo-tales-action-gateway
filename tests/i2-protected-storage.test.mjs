@@ -188,13 +188,13 @@ test('a paired handle refuses a physically replaced audit directory with byte-id
 test('released R1 and R2 manifests cannot enter the private paired scope', async (t) => {
   const directory = await workspace(t)
   const options = config(directory)
-  const gateway = await createActionGateway(options)
-  const original = await gateway.execute(first)
+  const original = await (await createActionGateway(options)).execute(first)
   assert.equal(original.decision, 'EXECUTED')
   const { projectId } = taskStoreIdentity(options.task.id)
   const store = await openProtectedTaskStore(directory, projectId)
   const unexpected = () => assert.fail('released format reached the private cutover or work callback')
   for (const revision of [1, 2]) {
+    const gateway = await createActionGateway(options)
     const before = await persistedFiles(directory)
     await assert.rejects(store.exclusive(unexpected, unexpected), { code: 'invalid-record' })
     assert.deepEqual(await gateway.inspect(first.operationKey), original)

@@ -79,12 +79,12 @@ export async function promotedAmbiguous(t, outcome = 'confirmed-effect') {
   const subject = await readSubject(root)
   assert.equal(subject.observedPrefix, 'reconciliation-required')
   const qualification = makeQualification(subject, generation, outcome)
-  return { root, directory: root, options, calls, gateway, receipt, generation, subject, qualification }
+  return { root, directory: root, options, calls, gateway: await createActionGateway(options), receipt, generation, subject, qualification }
 }
 
 export async function startNative(root, entered, continuation) {
-  const options = config(root)
-  const gateway = await createActionGateway({ ...options, review: async () => 'PENDING' })
+  const options = { ...config(root), review: async () => 'PENDING' }
+  const gateway = await createActionGateway(options)
   const pending = await gateway.execute(first)
   assert.equal(pending.decision, 'APPROVAL_REQUIRED')
   const generation = await promoteTaskStore(root, options.task.id)
@@ -132,7 +132,7 @@ export async function startNative(root, entered, continuation) {
       } } }],
   })
   await native.captureApproval(pending.approvalRequestId)
-  return { native, state, audit, binding, generation, gateway, proposalId: proposalRow.id,
+  return { native, state, audit, binding, generation, gateway: await createActionGateway(options), proposalId: proposalRow.id,
     decisionReads: () => decisionReads, invocations: () => invocations }
 }
 

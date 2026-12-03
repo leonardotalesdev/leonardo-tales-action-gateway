@@ -240,7 +240,7 @@ async function verifyAllowance(
 }
 
 export function createReconciliationDecisionKernel(
-  { store, now }: Readonly<{ store: PairedReconciliationStore; now: () => string }>,
+  { store, now, checkMode }: Readonly<{ store: PairedReconciliationStore; now: () => string; checkMode?: () => Promise<void> }>,
 ) {
   if (!isPairedReconciliationStore(store) || typeof now !== 'function') refuse('invalid-qualification')
   const { projectId, state, audit } = store
@@ -265,6 +265,7 @@ export function createReconciliationDecisionKernel(
 
   async function validateStore(originalTaskId: string): Promise<string> {
     return state.exclusive(async (port) => {
+      await checkMode?.()
       const row = await port.read(actionAllowanceKind, taskManifestId)
       if (!row) {
         for (const kind of [actionAllowanceKind, 'tasks', 'runs', 'execution', 'proposals',
@@ -283,6 +284,7 @@ export function createReconciliationDecisionKernel(
 
   async function observe(request: ObservationRequest): Promise<Observation> {
     return state.exclusive(async (port) => {
+      await checkMode?.()
       const manifest = await readManifest(port, projectId)
       if (manifest.storeGeneration === null) refuse('promotion-required')
       if (manifest.storeGeneration !== request.storeGeneration) refuse('stale-state')
@@ -316,6 +318,7 @@ export function createReconciliationDecisionKernel(
     const q = handle !== null && typeof handle === 'object' ? qualifications.get(handle) : undefined
     if (!q) refuse('invalid-qualification')
     return state.exclusive(async (port) => {
+      await checkMode?.()
       const manifest = await readManifest(port, projectId)
       if (manifest.storeGeneration === null) refuse('promotion-required')
       const { configuration } = manifest

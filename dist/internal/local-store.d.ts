@@ -106,6 +106,11 @@ type PhysicalTaskEvidence = TaskEvidence & Readonly<{
     manifest: LocalRecord;
     recordBytes(kind: string, id: string): Uint8Array | null;
 }>;
+export type GatewayModeEvidence = PhysicalTaskEvidence | Readonly<{
+    manifest: LocalRecord;
+    manifestBytes: Uint8Array;
+    checksumFor: HistoryReadPort['checksumFor'];
+}> | null;
 type VerifiedTaskCutover = Readonly<{
     historicalManifest: LocalRecord;
     inheritedHeld: ReadonlySet<string>;
@@ -127,22 +132,55 @@ export type ProtectedTaskStore = Readonly<{
     }> | null>, finalize?: (view: ProtectedTaskEvidence, qualified: LocalRecord) => Promise<LocalRecord>): Promise<'qualified' | 'audit-capacity-exhausted' | LocalRecord>;
 }>;
 export declare function isProtectedTaskStore(value: unknown): value is ProtectedTaskStore;
-/** I5 supplies the cutover verifier. No released entry point opens this writer. */
-export declare function openProtectedTaskStore(directory: string, projectId: string, options?: Readonly<{
+/** Each protected writer scope verifies the installed Task cutover. */
+export declare function openProtectedTaskStore(directory: string, projectId: string, { legacyDigestLocale, checkMode }?: Readonly<{
     legacyDigestLocale?: string;
+    checkMode?: () => Promise<void>;
 }>): Promise<ProtectedTaskStore>;
+type PromotionSnapshotMode = 'promotion' | 'inherited-held' | 'audit-prefix' | 'inherited-terminal';
 /** Existing Task paths only. The writer can replace just the canonical manifest. */
 export declare function openExistingPromotionStore(directory: string, projectId: string, checksumFor: LocalRecordPort['checksumFor'], options: LocalStoreOptions): Promise<{
-    snapshot: () => Promise<{
+    snapshot: (mode?: PromotionSnapshotMode) => Promise<{
         records: Map<string, Readonly<{
             envelope: RecordEnvelope;
             record: LocalRecord;
         }>[]>;
-        audit: string;
+        rawAllowance: Map<string, Uint8Array<ArrayBufferLike>>;
+        rawAudit: Uint8Array<ArrayBufferLike>;
+        fingerprint: string;
+    }>;
+    cutoverSnapshotUnderStateWriter(): Promise<{
+        historyFingerprint: string;
+        recordBytes(kind: string, id: string): Uint8Array<ArrayBuffer> | null;
+        records: Map<string, Readonly<{
+            envelope: RecordEnvelope;
+            record: LocalRecord;
+        }>[]>;
+        rawAllowance: Map<string, Uint8Array<ArrayBufferLike>>;
+        rawAudit: Uint8Array<ArrayBufferLike>;
         fingerprint: string;
     }>;
     requireStateUnlocked: () => Promise<void>;
     requireAuditUnlocked: () => Promise<void>;
+    withCutoverWriters<T>(work: (scope: Readonly<{
+        readManifest: () => Promise<Readonly<{
+            envelope: RecordEnvelope;
+            record: LocalRecord;
+        }>>;
+        snapshot: () => Promise<{
+            historyFingerprint: string;
+            recordBytes(kind: string, id: string): Uint8Array<ArrayBuffer> | null;
+            records: Map<string, Readonly<{
+                envelope: RecordEnvelope;
+                record: LocalRecord;
+            }>[]>;
+            rawAllowance: Map<string, Uint8Array<ArrayBufferLike>>;
+            rawAudit: Uint8Array<ArrayBufferLike>;
+            fingerprint: string;
+        }>;
+        syncSource(): Promise<void>;
+        replaceManifest(candidate: RecordEnvelope): Promise<void>;
+    }>) => Promise<T>): Promise<T>;
     exclusive<T>(work: (manifest: {
         read: () => Promise<Readonly<{
             envelope: RecordEnvelope;
@@ -152,3 +190,10 @@ export declare function openExistingPromotionStore(directory: string, projectId:
         sync(): Promise<void>;
     }) => Promise<T>): Promise<T>;
 }>;
+/** Read a fixed provisioning image. The caller supplies stability; this scan never takes a writer. */
+export declare function readVirginTaskImage(directory: string, originalTaskId: string): Promise<Uint8Array | null>;
+/** Read only the installed legacy manifest. R3 also requires its physical history from a single writer scope. */
+export declare function readGatewayModeEvidence(directory: string, originalTaskId: string, legacyDigestLocale?: string, strictChecksumFor?: HistoryReadPort['checksumFor']): Promise<Readonly<{
+    evidence: GatewayModeEvidence;
+    legacyDigestLocale?: string;
+}>>;

@@ -619,6 +619,7 @@ function createExecutionKernel(options: NativeOptions, checksumFor: LocalRecordP
           await audit.append(authority)
           return { checked, run, requested, approved, execution }
         })
+        if (host.beforeDispatch) await host.beforeDispatch()
         actionCurrent(prepared.checked.proposal)
         if (prepared.requested && prepared.approved) verifyDecision(prepared.approved, prepared.requested)
         const controller = new AbortController()

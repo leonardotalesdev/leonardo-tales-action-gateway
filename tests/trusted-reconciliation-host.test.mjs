@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { mkdir, readFile, readdir, symlink, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -12,6 +13,7 @@ import { createTaskRunStore } from '../dist/internal/task-run-store.js'
 import { transitionRun } from '../dist/internal/task-run.js'
 import { config, first, legacyIntent, persistedFiles, projectDirectory, records, second, time, workspace } from './fixture.mjs'
 import { auditPath, decisionRows, journal, openHistory, openKernel, promotedAmbiguous, readSubject } from './reconciliation-decision-fixture.mjs'
+import { allowance, assertEntries, copyActivatedScope, prepareAmbiguous, proofConfig, proofScope, writerPath } from './reconciliation-process-proof-fixture.mjs'
 
 const actorId = 'trusted-resolver'
 const later = '2030-01-01T00:00:00.001Z'
@@ -300,6 +302,54 @@ test('a valid evidence selector without a qualifying assessment grants no author
   const verified = await createTrustedReconciliationHost(hostOptions(fixture.root, async (context) => assessment(context)))
   assert.deepEqual(publicShape(await verified.reconcile(request)), finalReceipt('applied', 'reconciled-effect'))
   assert.equal(fixture.calls.handler, 1)
+})
+
+test('L1-17 no-effect evidence and callback boundaries on the same R2 history before and after cutover', async (t) => {
+  const legacy = await proofScope(t)
+  const { generation } = await prepareAmbiguous(legacy)
+  const enabled = await copyActivatedScope(t, legacy, generation)
+
+  for (const [scope, revision] of [[legacy, 2], [enabled, 3]]) {
+    const { root } = scope
+    const gateway = await createActionGateway(proofConfig(scope))
+    const state = await writerPath(root)
+    const audit = await writerPath(root, 'audit')
+    const before = await persistedFiles(root)
+
+    // The two findings refer to the same original attempt. Each alone must leave it held.
+    for (const missing of ['attemptFinalityDigest', 'effectAbsentDigest', null]) {
+      await t.test('R' + revision + ' ' + (missing ? 'missing ' + missing : 'complete evidence and exact replay'), async () => {
+        const callbacks = []
+        function observed(name) { callbacks.push([name, existsSync(state), existsSync(audit)]) }
+        const controller = await createTrustedReconciliationHost(hostOptions(root, async context => {
+          observed('resolver')
+          assert.equal(context.subject.storeGeneration, generation)
+          const finding = assessment(context, 'confirmed-no-effect')
+          if (missing) delete finding[missing]
+          return finding
+        }, { now() { observed('clock'); return time } }))
+
+        const result = await controller.reconcile(request)
+        if (missing) {
+          assert.deepEqual(result, refused('invalid-assessment'))
+          assert.deepEqual(callbacks, [['resolver', false, false]])
+          assert.deepEqual(await allowance(gateway), [4, 0, 6])
+          assert.deepEqual(await persistedFiles(root), before)
+        } else {
+          assert.deepEqual(result, finalReceipt('applied', 'reconciled-no-effect'))
+          assert.deepEqual(callbacks, [['resolver', false, false], ['clock', true, false], ['clock', true, revision === 3]])
+          assert.deepEqual(await allowance(gateway), [0, 0, 10])
+          const applied = await persistedFiles(root)
+          callbacks.length = 0
+          assert.deepEqual(await controller.reconcile(request), finalReceipt('replayed', 'reconciled-no-effect'))
+          assert.deepEqual(callbacks, [])
+          assert.deepEqual(await persistedFiles(root), applied)
+          assert.deepEqual(await allowance(gateway), [0, 0, 10])
+        }
+        await assertEntries(scope, [first])
+      })
+    }
+  }
 })
 
 test('resolver return validation does not invoke thenable, Promise-proxy or poisoned native Promise hooks', async (t) => {
@@ -725,7 +775,8 @@ test('genuine legacy history requires an explicit compatible locale before evide
   const verified = await createTrustedReconciliationHost({ ...trusted, legacyDigestLocale: 'sv-SE' })
   assert.deepEqual(await verified.reconcile(requested), finalReceipt('applied', 'reconciled-effect', requested))
   assert.equal(calls, 1)
-  assert.equal((await gateway.inspect(second.operationKey)).reason, 'reconciled-effect')
+  const reopened = await createActionGateway(options)
+  assert.equal((await reopened.inspect(second.operationKey)).reason, 'reconciled-effect')
 })
 
 test('deterministic R4 history does not construct a legacy collator', async (t) => {

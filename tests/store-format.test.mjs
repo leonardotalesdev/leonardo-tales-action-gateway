@@ -399,8 +399,10 @@ test('R1 golden identity, stale pre-promotion token, independent lineage and cop
   assert.equal(success(await runCli(t, copied)), firstGeneration)
   const other = await history(independent)
   assert.notEqual((await readReconciliationSubject(other.state, other.audit, other.projectId, first.operationKey)).expectedState, after.expectedState)
-  assert.deepEqual(await gateway.inspect(first.operationKey), receipt)
-  await gateway.execute(second)
+  await assert.rejects(gateway.inspect(first.operationKey), { code: 'stale-revision' })
+  const promotedGateway = await createActionGateway(config(root))
+  assert.deepEqual(await promotedGateway.inspect(first.operationKey), receipt)
+  await promotedGateway.execute(second)
   assert.deepEqual(await read(), after)
   const { envelope } = await manifest(root)
   envelope.record.payload.storeGeneration = 'd'.repeat(64)
@@ -427,7 +429,12 @@ test('R1 refuses an overlapping manifest change and normal inspect sees consiste
   const other = await held(t)
   const observed = []
   await promoteTaskStore(other.root, task, undefined, { async checkpoint(stage) {
-    if (stage !== 'directory-synced') observed.push({ stage, receipt: await other.gateway.inspect(first.operationKey) })
+    if (stage === 'temporary-synced') observed.push({ stage, receipt: await other.gateway.inspect(first.operationKey) })
+    if (stage === 'renamed') {
+      await assert.rejects(other.gateway.inspect(first.operationKey), { code: 'stale-revision' })
+      const reopened = await createActionGateway(config(other.root))
+      observed.push({ stage, receipt: await reopened.inspect(first.operationKey) })
+    }
   } })
   assert.deepEqual(observed, [
     { stage: 'temporary-synced', receipt }, { stage: 'renamed', receipt },
@@ -435,30 +442,37 @@ test('R1 refuses an overlapping manifest change and normal inspect sees consiste
 })
 
 test('corrupt, nested, future and identity-mismatched manifests fail closed even for missing-key inspection', async (t) => {
-  const { root, gateway } = await held(t)
+  const { root, receipt } = await held(t)
   await promoteTaskStore(root, task)
+  const gateway = await createActionGateway(config(root))
+  assert.equal(await gateway.inspect('missing'), null)
+  assert.deepEqual(await gateway.inspect(first.operationKey), receipt)
+
   const { path, envelope: valid } = await manifest(root)
-  for (const [label, mutate] of [
-    ['future revision', (e) => e.record.revision++],
-    ['extra wrapper field', (e) => e.record.payload.extra = true],
-    ['missing wrapper field', (e) => delete e.record.payload.sourceManifest],
-    ['wrong wrapper format', (e) => e.record.payload.schemaVersion = 'action-allowance/v0.3'],
-    ['wrong project', (e) => e.record.projectId = 'project-other'],
-    ['wrong kind', (e) => e.record.kind = 'tasks'],
-    ['wrong ID', (e) => e.record.id = 'unrelated'],
-    ['nested', (e) => e.record.payload.sourceManifest = structuredClone(valid)],
-    ['uppercase generation', (e) => e.record.payload.storeGeneration = 'A'.repeat(64)],
-    ['short generation', (e) => e.record.payload.storeGeneration = 'b'.repeat(63)],
-    ['zero generation', (e) => e.record.payload.storeGeneration = '0'.repeat(64)],
-    ['historical checksum', (e) => e.record.payload.sourceManifest.checksum = 'b'.repeat(64)],
-    ['unsupported digest version', (e) => e.digestVersion = 'utf16-v2'],
-    ['incompatible outer digest version', (e) => e.digestVersion = 'legacy-v0.1'],
-    ['unsupported envelope version', (e) => e.schemaVersion = 'local-record-envelope/v0.3'],
-    ['inner identity mismatch', (e) => {
+  const invalidRecord = { code: 'invalid-record' }
+  const corruptRecord = { code: 'corrupt-record' }
+  const invalidManifest = { name: 'Error', message: 'invalid-store-manifest' }
+  for (const [label, expectedError, mutate] of [
+    ['future revision', invalidRecord, (e) => e.record.revision++],
+    ['extra wrapper field', invalidRecord, (e) => e.record.payload.extra = true],
+    ['missing wrapper field', invalidRecord, (e) => delete e.record.payload.sourceManifest],
+    ['wrong wrapper format', invalidManifest, (e) => e.record.payload.schemaVersion = 'action-allowance/v0.3'],
+    ['wrong project', corruptRecord, (e) => e.record.projectId = 'project-other'],
+    ['wrong kind', corruptRecord, (e) => e.record.kind = 'tasks'],
+    ['wrong ID', corruptRecord, (e) => e.record.id = 'unrelated'],
+    ['nested', invalidManifest, (e) => e.record.payload.sourceManifest = structuredClone(valid)],
+    ['uppercase generation', invalidManifest, (e) => e.record.payload.storeGeneration = 'A'.repeat(64)],
+    ['short generation', invalidManifest, (e) => e.record.payload.storeGeneration = 'b'.repeat(63)],
+    ['zero generation', invalidManifest, (e) => e.record.payload.storeGeneration = '0'.repeat(64)],
+    ['historical checksum', corruptRecord, (e) => e.record.payload.sourceManifest.checksum = 'b'.repeat(64)],
+    ['unsupported digest version', corruptRecord, (e) => e.digestVersion = 'utf16-v2'],
+    ['incompatible outer digest version', invalidManifest, (e) => e.digestVersion = 'legacy-v0.1'],
+    ['unsupported envelope version', corruptRecord, (e) => e.schemaVersion = 'local-record-envelope/v0.3'],
+    ['inner identity mismatch', corruptRecord, (e) => {
       e.record.payload.sourceManifest.record.id = 'different-manifest'
       e.record.payload.sourceManifest = recheck(e.record.payload.sourceManifest)
     }],
-    ['malformed historical configuration', (e) => {
+    ['malformed historical configuration', invalidManifest, (e) => {
       e.record.payload.sourceManifest.record.payload.task.cap = 0
       e.record.payload.sourceManifest = recheck(e.record.payload.sourceManifest)
     }],
@@ -466,8 +480,8 @@ test('corrupt, nested, future and identity-mismatched manifests fail closed even
     const copy = structuredClone(valid)
     mutate(copy)
     await writeEnvelope(path, copy)
-    await assert.rejects(gateway.inspect('missing'), undefined, label)
-    await assert.rejects(gateway.inspect(first.operationKey), undefined, label)
+    await assert.rejects(gateway.inspect('missing'), expectedError, label)
+    await assert.rejects(gateway.inspect(first.operationKey), expectedError, label)
     const result = await runCli(t, root)
     noWrites(result)
   }
@@ -552,7 +566,8 @@ test('promotion uses runtime allowance totals for below-cap, exact-cap, and rele
       const before = await persistedFiles(root)
       success(await runCli(st, root))
       await unchangedExcept(root, before, (await manifest(root)).rel)
-      assert.partialDeepStrictEqual(await gateway.inspect(second.operationKey), expected)
+      const promoted = await createActionGateway(options)
+      assert.partialDeepStrictEqual(await promoted.inspect(second.operationKey), expected)
     })
   }
 })
