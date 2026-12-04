@@ -75,6 +75,66 @@ test('public requireL1 refuses an absent Task store and R1/R2 before initializat
   assert.deepEqual(f.calls, { measure: 2, review: 2, handler: 2 })
 })
 
+test('a Gateway opened before initialization refuses R2 and R3 even after binding to R1', async (t) => {
+  const f = await host(t)
+  const bound = await f.open()
+  const firstUseOnR2 = await f.open()
+  const firstUseOnR3 = await f.open()
+  const initializer = await f.open()
+  const receipt = await initializer.execute(first)
+  assert.deepEqual(await bound.inspect(first.operationKey), receipt)
+  const locks = await writerLocks(f)
+
+  async function assertStale(gateways) {
+    await withoutBusinessWork(f, async () => {
+      for (const gateway of gateways) {
+        await assert.rejects(gateway.inspect(first.operationKey), { code: 'stale-revision' })
+        await assert.rejects(gateway.execute(second), { code: 'stale-revision' })
+      }
+    }, locks)
+  }
+
+  const generation = await promoteTaskStore(f.root, f.taskId)
+  await assertStale([bound, firstUseOnR2])
+  assert.equal(await activate(f), generation)
+  await assertStale([bound, firstUseOnR3])
+})
+
+test('a Gateway opened before initialization rejects a different R1 configuration or Task', async (t) => {
+  const f = await host(t)
+  const differentApprover = await f.open({ approverId: 'another-operator' })
+  const sameTask = await f.open()
+  const initializer = await f.open()
+  assert.equal((await initializer.execute(first)).decision, 'EXECUTED')
+  const locks = await writerLocks(f)
+  await withoutBusinessWork(f, async () => {
+    await assert.rejects(differentApprover.execute(second), /task-configuration-conflict/)
+    await assert.rejects(differentApprover.inspect(first.operationKey), /task-configuration-conflict/)
+  }, locks)
+
+  const row = await manifest(f)
+  const payload = row.envelope.record.payload
+  await replaceFixtureRecord(row, { payload: { ...payload, task: { ...payload.task, id: 'another-task' } } })
+  await withoutBusinessWork(f, async () => {
+    await assert.rejects(sameTask.execute(second), /invalid-store-manifest/)
+    await assert.rejects(sameTask.inspect(first.operationKey), /invalid-store-manifest/)
+  }, locks)
+})
+
+test('a valid R1 manifest cannot bind a Gateway to inconsistent Run history', async (t) => {
+  const f = await host(t)
+  const peer = await f.open()
+  const initializer = await f.open()
+  assert.equal((await initializer.execute(first)).decision, 'EXECUTED')
+  const [run] = await records(f.root, 'runs')
+  // The envelope checksum remains valid, but its revision disagrees with the recorded Run.
+  await replaceFixtureRecord(run, { revision: run.envelope.record.revision + 1 })
+  await withoutBusinessWork(f, async () => {
+    await assert.rejects(peer.execute(second), /invalid-promotion-history|corrupt-record/)
+    await assert.rejects(peer.inspect(first.operationKey), /invalid-promotion-history|corrupt-record/)
+  }, await writerLocks(f))
+})
+
 test('the public R3 gateway reads inherited balances and keeps an unapproved request pending', async (t) => {
   const f = await host(t, async ({ operationKey }) => operationKey === second.operationKey ? 'PENDING' : 'APPROVED')
   const legacy = await f.open()

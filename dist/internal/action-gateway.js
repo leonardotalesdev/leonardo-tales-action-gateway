@@ -13,7 +13,7 @@ import { projectProtectedAccounting } from './protected-accounting.js';
 import { protectOrdinaryStorage } from './protected-ordinary-storage.js';
 import { readExecutionAuditBytes } from './execution-audit.js';
 import { taskStoreIdentity } from './store-manifest.js';
-import { createTaskCutoverVerifier, readTaskStoreMode, recheckTaskStoreMode } from './store-promotion.js';
+import { bindInitialR1, createTaskCutoverVerifier, readTaskStoreMode, recheckTaskStoreMode } from './store-promotion.js';
 import { hasReconciliationData, readReconciliationDecisions } from './reconciliation-decision.js';
 // Writer cleanup errors supersede this decision before it reaches the caller.
 class CapacityRefusal extends Error {
@@ -63,9 +63,16 @@ async function createOrdinaryGateway(options, verifyCutover) {
     let opened = initial && await readTaskStoreMode(task.id, initial.evidence, { requireL1 });
     const verifyInstalled = verifyCutover ?? (opened?.mode === 'protected' ? createTaskCutoverVerifier(task.id, opened) : undefined);
     const protectedLocale = verifyCutover ? legacyDigestLocale : initial?.legacyDigestLocale;
-    async function checkMode() {
-        if (opened)
-            await recheckTaskStoreMode(task.id, opened, (await readModeEvidence()).evidence);
+    async function checkMode(underStateWriter = false) {
+        if (!opened)
+            return;
+        const { evidence } = await readModeEvidence();
+        if (opened.mode === 'absent' && evidence?.manifest.revision === 1) {
+            opened = await bindInitialR1(directory, manifest, released.state.checksumFor, underStateWriter);
+        }
+        else {
+            await recheckTaskStoreMode(task.id, opened, evidence);
+        }
     }
     async function openReleasedStorage() {
         const state = await openLocalRecordStore(join(directory, 'state'), projectId, { legacyDigestLocale });
@@ -73,7 +80,7 @@ async function createOrdinaryGateway(options, verifyCutover) {
         // Includes the native kernel's approval, admission and result continuations.
         function exclusive(work) {
             return state.exclusive(async (port) => {
-                await checkMode();
+                await checkMode(true);
                 return work(port);
             });
         }

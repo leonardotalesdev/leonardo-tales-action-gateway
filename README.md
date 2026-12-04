@@ -200,6 +200,8 @@ Promotion and trusted reconciliation require the original compatible collation w
 
 **After Task manifest revision-2 promotion, do not resume normal operation with published `0.1.1`.** The old binary refuses known-key inspection, replay and fresh execution when they reach the manifest fence. Factory construction can still succeed and create missing directories. An absent-key inspection can return `null` and execution can briefly take a writer lock. This fence provides neither a supported downgrade procedure nor mixed-version writer safety.
 
+After L1 activation to Task manifest revision 3, the ordinary Gateway factory in published `0.2.0` can still construct a Gateway instance. Both newly opened Gateways and those opened before activation reject the tested `inspect` and `execute` calls with `invalid-store-manifest`. Successful construction is not evidence of a supported downgrade or safe mixed-version operation. [Ordinary Gateway compatibility test](https://github.com/leonardotalesdev/leonardo-tales-action-gateway/blob/456bcb60442b76999ec130bc2a16e4d20fe5bf2a/tests/i5-l1-16-ordinary.test.mjs)
+
 ## Scope and non-goals
 
 The supported model is a trusted host, cooperating processes on one Linux machine, Node.js 22.18.0 or later, and a supported local filesystem with durable rename and fsync semantics. Keep the store private. Symlink directory components and symlinked or hard-linked record and audit files are rejected. Same-user hostile writes are outside the storage contract.
@@ -228,7 +230,7 @@ The package ships compiled ESM and TypeScript declarations and has zero runtime 
 
 ## Version and distribution
 
-`0.2.0` is a local, unpublished candidate. Compared with published `0.1.1`, it introduces explicit offline Task store promotion and trusted-host reconciliation for eligible attempts. Both installed examples and the compatibility checks are exercised by the packed verifier. The public API and local process proofs are scoped to the model above.
+Version `0.2.0` is [published on npm](https://github.com/leonardotalesdev/leonardo-tales-action-gateway/releases/tag/v0.2.0#npm). Compared with published `0.1.1`, it introduces explicit offline Task store promotion and trusted-host reconciliation for eligible attempts. The L1 changes described here have not been published to npm. Both installed examples and the compatibility checks are exercised by the packed verifier. The public API and local process proofs are scoped to the model above.
 
 Extracted from the Leonardo Tales Core governance and execution research program. Maintained by Hakan Demirci. Copyright 2026 Hakan Demirci for maintainer-owned Action Gateway contributions.
 

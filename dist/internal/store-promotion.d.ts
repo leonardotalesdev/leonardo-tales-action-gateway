@@ -1,4 +1,4 @@
-import { type GatewayModeEvidence, type LocalStoreOptions, type VerifyTaskCutover } from './local-store.js';
+import { type GatewayModeEvidence, type LocalRecordPort, type LocalStoreOptions, type VerifyTaskCutover } from './local-store.js';
 import { type HistoricalManifest } from './store-manifest.js';
 type InheritedHeldCommitment = Readonly<{
     count: number;
@@ -101,6 +101,11 @@ type TaskStoreMode = Readonly<{
     mode: 'protected';
     storeGeneration: string;
 }>;
+/** Bind a previously empty ordinary handle to a peer's first R1 using one writer-protected snapshot. */
+export declare function bindInitialR1(directory: string, expected: HistoricalManifest, checksumFor: LocalRecordPort['checksumFor'], underStateWriter: boolean): Promise<Readonly<{
+    readonly mode: "legacy";
+    readonly storeGeneration: null;
+}>>;
 /** Null denotes verified Task-store absence. A present snapshot must include its physical manifest. */
 export declare function readTaskStoreMode(originalTaskId: string, evidence: GatewayModeEvidence, { requireL1 }?: Readonly<{
     requireL1?: boolean;

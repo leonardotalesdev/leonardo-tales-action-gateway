@@ -346,6 +346,20 @@ export function createTaskCutoverVerifier(originalTaskId, opened) {
         return history;
     };
 }
+/** Bind a previously empty ordinary handle to a peer's first R1 using one writer-protected snapshot. */
+export async function bindInitialR1(directory, expected, checksumFor, underStateWriter) {
+    const { projectId, taskId } = taskStoreIdentity(expected.task.id);
+    const store = await openExistingPromotionStore(directory, projectId, checksumFor, {});
+    const snapshot = underStateWriter ? await store.cutoverSnapshotUnderStateWriter()
+        : await store.withCutoverWriters(writer => writer.snapshot());
+    const manifest = snapshot.records.get(actionAllowanceKind)?.find(({ record }) => record.id === taskManifestId);
+    if (manifest?.record.revision !== 1)
+        throw new LocalStoreError('stale-revision');
+    const { configuration } = await verifyHistory(snapshot, taskId, projectId, checksumFor);
+    if (digest(configuration) !== digest(expected))
+        throw new Error('task-configuration-conflict');
+    return Object.freeze({ mode: 'legacy', storeGeneration: null });
+}
 /** Null denotes verified Task-store absence. A present snapshot must include its physical manifest. */
 export async function readTaskStoreMode(originalTaskId, evidence, { requireL1 = false } = {}) {
     if (!localId(originalTaskId))

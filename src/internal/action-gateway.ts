@@ -15,8 +15,8 @@ import { projectProtectedAccounting } from './protected-accounting.js'
 import { protectOrdinaryStorage } from './protected-ordinary-storage.js'
 import { readExecutionAuditBytes } from './execution-audit.js'
 
-import { taskStoreIdentity, type TaskSettings } from './store-manifest.js'
-import { createTaskCutoverVerifier, readTaskStoreMode, recheckTaskStoreMode } from './store-promotion.js'
+import { taskStoreIdentity, type HistoricalManifest, type TaskSettings } from './store-manifest.js'
+import { bindInitialR1, createTaskCutoverVerifier, readTaskStoreMode, recheckTaskStoreMode } from './store-promotion.js'
 import { hasReconciliationData, readReconciliationDecisions } from './reconciliation-decision.js'
 import type { ReconciliationRecord } from './reconciliation-record.js'
 type Decision = 'APPROVED' | 'DENIED' | 'PENDING'
@@ -87,15 +87,21 @@ async function createOrdinaryGateway(options: ActionGatewayOptions, verifyCutove
   })
   if (stat && (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0)) throw new Error('unsafe-action-gateway-directory')
   const { projectId, taskId } = taskStoreIdentity(task.id)
-  const manifest = { schemaVersion: 'action-allowance/v0.1', task, action, revision, approverId, timeoutMs }
+  const manifest: HistoricalManifest = { schemaVersion: 'action-allowance/v0.1', task, action, revision, approverId, timeoutMs }
   const readModeEvidence = () => readGatewayModeEvidence(directory, task.id, legacyDigestLocale)
   const initial = verifyCutover ? undefined : await readModeEvidence()
   let opened = initial && await readTaskStoreMode(task.id, initial.evidence, { requireL1 })
   const verifyInstalled = verifyCutover ?? (opened?.mode === 'protected' ? createTaskCutoverVerifier(task.id, opened) : undefined)
   const protectedLocale = verifyCutover ? legacyDigestLocale : initial?.legacyDigestLocale
 
-  async function checkMode() {
-    if (opened) await recheckTaskStoreMode(task.id, opened, (await readModeEvidence()).evidence)
+  async function checkMode(underStateWriter = false) {
+    if (!opened) return
+    const { evidence } = await readModeEvidence()
+    if (opened.mode === 'absent' && evidence?.manifest.revision === 1) {
+      opened = await bindInitialR1(directory, manifest, released!.state.checksumFor, underStateWriter)
+    } else {
+      await recheckTaskStoreMode(task.id, opened, evidence)
+    }
   }
 
   async function openReleasedStorage() {
@@ -104,7 +110,7 @@ async function createOrdinaryGateway(options: ActionGatewayOptions, verifyCutove
     // Includes the native kernel's approval, admission and result continuations.
     function exclusive<T>(work: (port: LocalLockedRecordPort) => Promise<T>) {
       return state.exclusive(async (port) => {
-        await checkMode()
+        await checkMode(true)
         return work(port)
       })
     }
