@@ -494,7 +494,8 @@ test('the actual Swedish legacy store requires explicit locale verification by t
   await apply(await openKernel(root, { legacyDigestLocale: 'sv-SE' }), qualification)
   assert.equal((await decisionRows(root))[0].envelope.digestVersion, 'utf16-v1')
   assert.deepEqual(await readSubject(root, second.operationKey, 'sv-SE'), subject)
-  assert.equal((await gateway.inspect(second.operationKey)).reason, 'reconciled-effect')
+  const reopened = await createActionGateway(options)
+  assert.equal((await reopened.inspect(second.operationKey)).reason, 'reconciled-effect')
   await assertOnlyDecisionAndAuditChanged(root, initial)
 })
 

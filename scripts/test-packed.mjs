@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { constants } from 'node:fs'
-import { copyFile, mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { copyFile, cp, mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { createRequire, isBuiltin } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
@@ -54,10 +54,10 @@ try {
     assert.ok(entry.isFile() && /\.(js|d\.ts)$/.test(path), path)
     return path
   })
-  assert.equal(distFiles.length, 46)
+  assert.equal(distFiles.length, 56)
   const expectedPaths = [...distFiles, 'LICENSE', 'LICENSES/Apache-2.0.txt', 'README.md', 'package.json',
     rowExportExample, reconciliationExample].sort()
-  assert.equal(pack.files.length, 52)
+  assert.equal(pack.files.length, 62)
   assert.deepEqual(pack.files.map(({ path }) => path).sort(), expectedPaths)
   for (const { path, mode } of pack.files) {
     assert.ok(Number.isInteger(mode), path + ' archive mode')
@@ -106,12 +106,15 @@ try {
   // Only the compiler is supplied by the harness. All imports resolve in the consumer.
   run(process.execPath, [tsc, '-p', 'tsconfig.json'])
   await mkdir(join(consumer, 'data'), { mode: 0o700 })
+  await mkdir(join(consumer, 'virgin-data'), { mode: 0o700 })
   run(process.execPath, ['--input-type=module', '-e', [
     "import assert from 'node:assert/strict'",
     "import * as api from '@leonardo-tales/action-gateway'",
-    "import { verify } from './out/consumer.js'",
-    "assert.deepEqual(Object.keys(api), ['createActionGateway', 'createTrustedReconciliationHost'])",
-    ...['internal/execution-gateway', 'internal/store-promotion', 'internal/reconciliation',
+    "import { provisionInMaintenance, verify } from './out/consumer.js'",
+    "assert.deepEqual(Object.keys(api), ['activateTaskStoreL1', 'createActionGateway', 'createTrustedReconciliationHost', 'provisionTaskStoreL1'])",
+    ...['internal/audit-capacity', 'internal/audit-slot-classifier', 'internal/execution-gateway',
+      'internal/store-promotion', 'internal/reconciliation', 'internal/protected-accounting',
+      'internal/protected-ordinary-storage', 'internal/ordinary-audit-capacity',
       'internal/reconciliation-decision', 'internal/reconciliation-record', 'internal/local-store',
       'internal/trusted-reconciliation-host', 'cli/promote-r2'].flatMap((path) =>
       [path, `dist/${path}.js`].map((specifier) =>
@@ -121,6 +124,13 @@ try {
     "const receipt = await verify(process.cwd() + '/data')",
     "assert.equal(receipt.decision, 'EXECUTED')",
     "assert.equal(receipt.remaining, 0)",
+    // Only this consumer has access to the virgin directory. It starts no workers or supervisors.
+    "const directory = process.cwd() + '/virgin-data'",
+    "const generation = await provisionInMaintenance(directory, async (target, work) => {",
+    "  assert.deepEqual(target, { directory, taskId: 'empty-consumer-task' })",
+    "  await work()",
+    "})",
+    "assert.match(generation, /^[a-f0-9]{64}$/)",
   ].join('\n')])
   const manifestPath = join(consumer, 'data', 'state',
     // Stable Task and record filenames use the public format's scalar SHA-256.
@@ -143,16 +153,40 @@ try {
     "import { prepareReconciliation } from './out/consumer.js'",
     "assert.equal((await prepareReconciliation(process.cwd() + '/data')).decision, 'UNKNOWN')",
   ].join('\n')])
-  assert.match(run(bin, ['--directory', join(consumer, 'data'), '--task-id', 'recovery-task']), /^[a-f0-9]{64}\n$/)
+  const recoveryGeneration = run(bin, ['--directory', join(consumer, 'data'), '--task-id', 'recovery-task'])
+  assert.match(recoveryGeneration, /^[a-f0-9]{64}\n$/)
+  await cp(join(consumer, 'data'), join(consumer, 'l1-data'), { recursive: true })
   run(process.execPath, ['--input-type=module', '-e', [
     "import assert from 'node:assert/strict'",
-    "import { verifyReconciliation } from './out/consumer.js'",
+    "import { activateInMaintenance, verifyReconciliation } from './out/consumer.js'",
     "const { controllerKeys, receipt, replay } = await verifyReconciliation(process.cwd() + '/data')",
     "assert.deepEqual(controllerKeys, ['reconcile'])",
     "assert.equal(receipt.status, 'applied')",
     "assert.equal(receipt.outcome, 'reconciled-effect')",
     "assert.deepEqual(replay, { ...receipt, status: 'replayed' })",
+    // The consumer is the only submitter and has awaited every call. It has no background workers.
+    "const directory = process.cwd() + '/data'",
+    "const taskId = 'recovery-task'",
+    "const generation = await activateInMaintenance(directory, taskId, async (target, work) => {",
+    "  assert.deepEqual(target, { directory, taskId })",
+    "  await work()",
+    "})",
+    `assert.equal(generation, ${JSON.stringify(recoveryGeneration.trim())})`,
+    "const enabledDirectory = process.cwd() + '/l1-data'",
+    "assert.equal(await activateInMaintenance(enabledDirectory, taskId, async (target, work) => {",
+    "  assert.deepEqual(target, { directory: enabledDirectory, taskId })",
+    "  await work()",
+    "}), generation)",
+    "assert.deepEqual(await verifyReconciliation(enabledDirectory), { controllerKeys, receipt, replay })",
   ].join('\n')])
+  // All product imports in the public maintenance tests resolve from the installed archive.
+  await mkdir(join(consumer, 'tests'))
+  const maintenanceTests = ['i5-activation.test.mjs', 'i5-public-provisioning.test.mjs']
+  for (const fixture of [...maintenanceTests, 'fixture.mjs', 'i5-read-only-fixture.mjs']) {
+    await copyFile(join(root, 'tests', fixture), join(consumer, 'tests', fixture))
+  }
+  process.stdout.write(run(process.execPath, ['--test', ...maintenanceTests.map(file => join('tests', file))], consumer,
+    { ...env, ACTION_GATEWAY_TEST_PROMOTE_BIN: bin }))
   for (const path of [rowExportExample, reconciliationExample]) {
     const source = await readFile(join(installed, path), 'utf8')
     for (const { fileName } of ts.preProcessFile(source, true, true).importedFiles) {
@@ -178,7 +212,7 @@ try {
     await copyFile(archive, candidatePath, constants.COPYFILE_EXCL)
     assert.deepEqual(await readFile(candidatePath), archiveBytes, 'retained archive differs from verified bytes')
   }
-  console.log('Offline tarball install, public ESM and TypeScript, private subpath checks, installed promotion and both installed examples passed.')
+  console.log('Offline tarball install, public ESM and TypeScript, private subpath checks, R2 promotion, L1 activation, virgin L1 provisioning and both installed examples passed.')
   process.stdout.write(output)
   process.stdout.write(reconciliationOutput)
   console.log(JSON.stringify({

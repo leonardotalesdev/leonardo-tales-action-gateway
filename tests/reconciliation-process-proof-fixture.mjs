@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict'
 import { fork } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
-import { lstat, mkdir, mkdtemp, open, readFile, rm } from 'node:fs/promises'
+import { copyFile, cp, lstat, mkdir, mkdtemp, open, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { createActionGateway } from '../dist/index.js'
 import { readExecutionAudit } from '../dist/internal/execution-audit.js'
 import { qualificationDigest, reconciliationDecisionId, reconciliationEventId } from '../dist/internal/reconciliation-record.js'
-import { promoteTaskStore } from '../dist/internal/store-promotion.js'
-import { config, first, projectDirectory, records, second } from './fixture.mjs'
+import { activateExistingR2TaskStore, promoteTaskStore } from '../dist/internal/store-promotion.js'
+import { config, first, persistedFiles, projectDirectory, records, second } from './fixture.mjs'
 import { auditPath, decisionRows, makeQualification, readSubject } from './reconciliation-decision-fixture.mjs'
 
 export const proofTimeout = 60_000
@@ -157,6 +157,28 @@ export async function proofScope(t) {
   return { root, entryLog, start, spawn, close }
 }
 
+// Branch a quiescent synthetic R2 history before either side starts reconciliation.
+export async function copyActivatedScope(t, source, generation, legacyDigestLocale) {
+  const enabled = await proofScope(t)
+  const original = await persistedFiles(source.root)
+  await cp(source.root, enabled.root, { recursive: true })
+  await copyFile(source.entryLog, enabled.entryLog).catch((error) => {
+    if (error.code !== 'ENOENT') throw error
+  })
+  assert.deepEqual(await persistedFiles(enabled.root), original)
+  const manifest = (await records(enabled.root, 'action-allowance')).find(({ envelope }) => envelope.record.id === 'task-allowance')
+  assert.equal(manifest.envelope.record.revision, 2)
+  const id = config(enabled.root).task.id
+  assert.equal(await activateExistingR2TaskStore(enabled.root, id, work => work(), { legacyDigestLocale }), generation)
+  const after = await persistedFiles(enabled.root)
+  const manifestKey = relative(enabled.root, manifest.path)
+  const wrapper = JSON.parse(after[manifestKey]).record
+  assert.equal(wrapper.revision, 3)
+  assert.deepEqual(wrapper.payload.sourceManifest, manifest.envelope)
+  assert.deepEqual(after, { ...original, [manifestKey]: after[manifestKey] })
+  return enabled
+}
+
 export async function recordEntry(entryLog, operationKey, attemptId) {
   assert.equal(typeof attemptId, 'string', 'handler entry must identify the actual attempt')
   const file = await open(entryLog, 'a', 0o600)
@@ -200,15 +222,15 @@ export async function prepareAmbiguous(scope) {
   const subject = await readSubject(scope.root)
   assert.equal(subject.observedPrefix, 'reconciliation-required')
   const qualification = makeQualification(subject, generation)
-  return { gateway, options, receipt, generation, subject, qualification }
+  return { gateway: await createActionGateway(options), options, receipt, generation, subject, qualification }
 }
 
-export async function assertDecision(root, { revision, qualification, eventCount }) {
+export async function assertDecision(root, { revision, qualification, eventCount, manifestRevision = 2 }) {
   const rows = await decisionRows(root)
   assert.equal(rows.length, revision === 0 ? 0 : 1)
   const allowanceRows = (await records(root, 'action-allowance')).map(({ envelope }) => envelope.record)
   const manifest = allowanceRows.find(({ id }) => id === 'task-allowance')
-  assert.equal(manifest.revision, 2)
+  assert.equal(manifest.revision, manifestRevision)
   const history = readExecutionAudit(await readFile(await auditPath(root), 'utf8'), manifest.projectId)
   const events = history.filter(({ event }) => event.type === 'reconciliation-decision-qualified')
   assert.equal(events.length, eventCount)
@@ -219,7 +241,9 @@ export async function assertDecision(root, { revision, qualification, eventCount
   assert.equal(record.revision, revision)
   assert.equal(record.id, id)
   assert.equal(record.projectId, qualification.projectId)
-  assert.equal(manifest.payload.storeGeneration, qualification.storeGeneration)
+  const promoted = manifestRevision === 3 ? manifest.payload.sourceManifest.record : manifest
+  assert.equal(promoted.revision, 2)
+  assert.equal(promoted.payload.storeGeneration, qualification.storeGeneration)
   assert.equal(record.payload.phase, revision === 1 ? 'qualified' : 'applied')
   if (revision === 1) assert.equal(record.payload.appliedAt, null)
   else assert.ok(record.payload.appliedAt >= qualification.qualifiedAt)

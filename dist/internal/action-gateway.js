@@ -1,16 +1,28 @@
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createTaskRunStore } from './task-run-store.js';
+import { createTaskRunStore, restoreRun, restoreTask } from './task-run-store.js';
 import { createTask, createRun, getRunNextAction, transitionRun } from './task-run.js';
 import { validateActionProposal } from './action-contract.js';
 import { createTaskAllowance, nativeRunId, operationId, positiveInteger } from './action-allowance.js';
-import { createTrustedExecutionGateway, parseStoredProposal } from './execution-gateway.js';
-import { approvalDecisionId, parseApprovalDecision, parseApprovalRequest } from './gateway-approval.js';
+import { createProtectedExecutionGateway, createTrustedExecutionGateway, parseStoredProposal } from './execution-gateway.js';
+import { approvalDecisionId, parseApprovalDecision, parseApprovalRequest, verifyOrderedApprovalHistory } from './gateway-approval.js';
 import { ExecutionGatewayError } from './gateway-contract.js';
 import { computeSnapshotChecksum as digest, currentDigestVersion } from './digest.js';
-import { actionAllowanceKind, copyLocalJson, localId, localObject, localTimestamp, openLocalAuditPort, openLocalRecordStore, canonicalGatewayPath } from './local-store.js';
+import { actionAllowanceKind, copyLocalJson, localId, localObject, localTimestamp, openLocalAuditPort, openLocalRecordStore, canonicalGatewayPath, openProtectedTaskStore, readGatewayModeEvidence, LocalStoreError } from './local-store.js';
+import { projectProtectedAccounting } from './protected-accounting.js';
+import { protectOrdinaryStorage } from './protected-ordinary-storage.js';
+import { readExecutionAuditBytes } from './execution-audit.js';
 import { taskStoreIdentity } from './store-manifest.js';
+import { bindInitialR1, createTaskCutoverVerifier, readTaskStoreMode, recheckTaskStoreMode } from './store-promotion.js';
 import { hasReconciliationData, readReconciliationDecisions } from './reconciliation-decision.js';
+// Writer cleanup errors supersede this decision before it reaches the caller.
+class CapacityRefusal extends Error {
+    receipt;
+    constructor(receipt) {
+        super(receipt.reason);
+        this.receipt = receipt;
+    }
+}
 function runAction(result) {
     if (!result.ok)
         throw new Error(result.error);
@@ -18,23 +30,66 @@ function runAction(result) {
 }
 /** Trusted local host only. Expose a narrower input-only tool wrapper to an agent. */
 export async function createActionGateway(options) {
-    const { directory, approverId, review, timeoutMs = 10_000, now = () => new Date().toISOString() } = options;
+    return createOrdinaryGateway(options);
+}
+/** Internal I3 composition. The cutover verifier and protected store are mandatory. */
+export async function createProtectedActionGateway(options, verifyCutover) {
+    if (typeof verifyCutover !== 'function')
+        throw new LocalStoreError('invalid-record');
+    return createOrdinaryGateway(options, verifyCutover);
+}
+async function createOrdinaryGateway(options, verifyCutover) {
+    const { directory, approverId, review, legacyDigestLocale, requireL1 = false, timeoutMs = 10_000, now = () => new Date().toISOString() } = options;
     const task = copyLocalJson(options.task);
     const { id: action, revision, amount: measure, execute: handler } = options.tool;
-    if (!canonicalGatewayPath(directory)
+    if (!canonicalGatewayPath(directory) || typeof requireL1 !== 'boolean'
         || !localId(task.id) || !localId(task.unit) || !positiveInteger(task.cap) || !localTimestamp(task.expiresAt)
         || !localId(approverId) || !localId(action) || !/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(action)
         || !positiveInteger(revision) || !positiveInteger(timeoutMs) || timeoutMs > 30_000
         || typeof measure !== 'function' || typeof handler !== 'function' || typeof review !== 'function')
         throw new Error('invalid-action-gateway-config');
     localObject(task, ['id', 'cap', 'unit', 'expiresAt']);
-    const stat = await lstat(directory);
-    if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0)
+    const stat = await lstat(directory).catch((error) => {
+        if (requireL1 && error.code === 'ENOENT')
+            return null;
+        throw error;
+    });
+    if (stat && (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0))
         throw new Error('unsafe-action-gateway-directory');
     const { projectId, taskId } = taskStoreIdentity(task.id);
     const manifest = { schemaVersion: 'action-allowance/v0.1', task, action, revision, approverId, timeoutMs };
-    const state = await openLocalRecordStore(join(directory, 'state'), projectId, { legacyDigestLocale: options.legacyDigestLocale });
-    const audit = await openLocalAuditPort(join(directory, 'audit'), projectId);
+    const readModeEvidence = () => readGatewayModeEvidence(directory, task.id, legacyDigestLocale);
+    const initial = verifyCutover ? undefined : await readModeEvidence();
+    let opened = initial && await readTaskStoreMode(task.id, initial.evidence, { requireL1 });
+    const verifyInstalled = verifyCutover ?? (opened?.mode === 'protected' ? createTaskCutoverVerifier(task.id, opened) : undefined);
+    const protectedLocale = verifyCutover ? legacyDigestLocale : initial?.legacyDigestLocale;
+    async function checkMode(underStateWriter = false) {
+        if (!opened)
+            return;
+        const { evidence } = await readModeEvidence();
+        if (opened.mode === 'absent' && evidence?.manifest.revision === 1) {
+            opened = await bindInitialR1(directory, manifest, released.state.checksumFor, underStateWriter);
+        }
+        else {
+            await recheckTaskStoreMode(task.id, opened, evidence);
+        }
+    }
+    async function openReleasedStorage() {
+        const state = await openLocalRecordStore(join(directory, 'state'), projectId, { legacyDigestLocale });
+        const audit = await openLocalAuditPort(join(directory, 'audit'), projectId);
+        // Includes the native kernel's approval, admission and result continuations.
+        function exclusive(work) {
+            return state.exclusive(async (port) => {
+                await checkMode(true);
+                return work(port);
+            });
+        }
+        return { state: { ...state, exclusive }, audit };
+    }
+    const released = verifyInstalled ? undefined : await openReleasedStorage();
+    const protectedStorage = verifyInstalled
+        ? protectOrdinaryStorage(await openProtectedTaskStore(directory, projectId, { legacyDigestLocale: protectedLocale }), verifyInstalled, protectedLocale)
+        : undefined;
     const allowance = createTaskAllowance(projectId, taskId, task.cap, manifest);
     const agentRef = { id: 'action-gateway-host', revision: 1 };
     const agent = {
@@ -83,7 +138,7 @@ export async function createActionGateway(options) {
             input: { payload: input, amount: operation.amount, unit: task.unit, operationKey: operation.key },
             target: { kind: 'logical-operation', resource: operation.key } }, { task: owner, run, agent, definitions: [definition], createdAt: operation.createdAt }));
     }
-    async function storedApproval(value, port = state) {
+    async function storedApproval(value, port) {
         const registered = await port.read('proposals', operationId(value.key));
         if (!registered)
             return null;
@@ -104,9 +159,21 @@ export async function createActionGateway(options) {
             throw new Error('approval-binding-conflict');
         return { request, decision: recorded ? parseApprovalDecision(recorded.payload, request, hash) : null };
     }
+    async function protectedApproval(value, view) {
+        const approval = await storedApproval(value, view.state);
+        if (!approval || value.phase !== 'pending')
+            return approval && { ...approval, approvalComplete: false };
+        const taskRow = await view.state.read('tasks', taskId);
+        const runRow = await view.state.read('runs', nativeRunId(value.runId));
+        if (!taskRow || !runRow)
+            throw new LocalStoreError('corrupt-record');
+        const run = restoreRun(restoreTask(taskRow.payload), runRow.payload);
+        const history = verifyOrderedApprovalHistory(approval.request.proposal, run, approval.request, approval.decision, readExecutionAuditBytes(view.journal(), projectId), approverId);
+        return { ...approval, approvalComplete: history.approvalComplete };
+    }
     async function allowanceObservation(port) {
         const rows = await port.list(actionAllowanceKind);
-        const auditText = await audit.read();
+        const auditText = await released.audit.read();
         return { rows, hasReconciliation: hasReconciliationData(rows, auditText) };
     }
     async function lockedReconciliationView(writer) {
@@ -115,15 +182,13 @@ export async function createActionGateway(options) {
         await writer.syncDecisionDirectory();
         const port = writer.strictHistory;
         const rows = await port.list(actionAllowanceKind);
-        const decisions = await readReconciliationDecisions(port, audit, projectId, rows);
+        const decisions = await readReconciliationDecisions(port, released.audit, projectId, rows);
         return { port, rows, decisions };
     }
-    async function projectReceipt(port, rows, decisions, key, override, replayed = false) {
-        const { totals, selected } = await allowance.snapshot(port, key, decisions, rows);
+    function projectReceipt({ totals, selected }, approval, override, replayed = false) {
         if (!selected)
             return null;
         const { value, result } = selected;
-        const approval = await storedApproval(value, port);
         let decision = 'APPROVAL_REQUIRED';
         let reason = 'exact-approval-required';
         if (value.phase === 'blocked') {
@@ -154,7 +219,7 @@ export async function createActionGateway(options) {
             decision = 'BLOCKED';
             reason = 'approval-denied';
         }
-        else if (approval && now() >= approval.request.expiresAt) {
+        else if (approval ? now() >= approval.request.expiresAt : protectedStorage && now() >= task.expiresAt) {
             decision = 'BLOCKED';
             reason = 'expired';
         }
@@ -165,12 +230,41 @@ export async function createActionGateway(options) {
             replayed, approvalRequestId: approval?.request.id ?? null,
             evidenceId: result && result.status !== 'unknown' ? result.evidenceRef.id : null });
     }
+    async function releasedReceipt(port, rows, decisions, key, override, replayed = false) {
+        const accounting = await allowance.snapshot(port, key, decisions, rows);
+        const approval = accounting.selected && await storedApproval(accounting.selected.value, port);
+        return projectReceipt(accounting, approval ?? null, override, replayed);
+    }
+    async function protectedReceipt(view, accounting, override, replayed = false) {
+        const value = accounting.selected?.value;
+        const approval = value ? await protectedApproval(value, view) : null;
+        const incomplete = approval?.decision?.decision === 'APPROVED' && !approval.approvalComplete && value?.phase === 'pending';
+        if (incomplete && (!override || override.reason === 'audit-capacity-exhausted')) {
+            override = { decision: 'BLOCKED', reason: 'approval-history-incomplete' };
+        }
+        return projectReceipt(accounting, approval, override, replayed);
+    }
+    async function capacityRefusalError(view, accounting) {
+        const refusal = await protectedReceipt(view, accounting, { decision: 'BLOCKED', reason: 'audit-capacity-exhausted' });
+        if (!refusal)
+            throw new LocalStoreError('corrupt-record');
+        return new CapacityRefusal(refusal);
+    }
     async function readReceipt(key, override, replayed = false) {
+        if (protectedStorage)
+            return protectedStorage.exclusive((_port, scope) => scope.observe(async (view) => {
+                await allowance.verifyManifest(view.state);
+                return protectedReceipt(view, await projectProtectedAccounting(view, projectId, key), override, replayed);
+            }));
+        const { state } = released;
         const before = await allowanceObservation(state);
         if (!before.hasReconciliation) {
-            const result = await projectReceipt(state, before.rows, undefined, key, override, replayed);
-            if (!(await allowanceObservation(state)).hasReconciliation)
+            const result = await releasedReceipt(state, before.rows, undefined, key, override, replayed);
+            if (!(await allowanceObservation(state)).hasReconciliation) {
+                // Released readers can inspect without taking S. Check the mode again before returning their projection.
+                await checkMode();
                 return result;
+            }
         }
         // A visible revision-2 rename may be uncertain until directory sync succeeds.
         return state.exclusive(async (writer) => {
@@ -178,7 +272,7 @@ export async function createActionGateway(options) {
             if (!view)
                 throw new Error('invalid-reconciliation-history');
             await allowance.verifyManifest(view.port);
-            return projectReceipt(view.port, view.rows, view.decisions, key, override, replayed);
+            return releasedReceipt(view.port, view.rows, view.decisions, key, override, replayed);
         });
     }
     async function receipt(key, override, replayed = false) {
@@ -191,8 +285,11 @@ export async function createActionGateway(options) {
         async inspect(operationKey) {
             if (!localId(operationKey))
                 throw new Error('invalid-operation-key');
-            const value = await allowance.read(state, operationKey);
-            await allowance.verifyManifest(state, value ? 'existing' : 'inspect');
+            await checkMode();
+            if (released) {
+                const value = await allowance.read(released.state, operationKey);
+                await allowance.verifyManifest(released.state, value ? 'existing' : 'inspect');
+            }
             return readReceipt(operationKey);
         },
         async execute(intent) {
@@ -202,11 +299,9 @@ export async function createActionGateway(options) {
             const input = copyLocalJson(supplied);
             if (Array.isArray(input))
                 throw new Error('invalid-action-intent');
+            await checkMode();
             // Task metadata and the logical identity are written with the same project writer as admission.
-            const prepared = await state.exclusive(async (port) => {
-                await lockedReconciliationView(port);
-                await allowance.verifyManifest(port, 'initialize');
-                const existing = await allowance.read(port, operationKey);
+            const prepare = async (port, existing) => {
                 const digestVersion = existing?.digestVersion ?? currentDigestVersion;
                 const hash = port.checksumFor(digestVersion);
                 const inputDigest = hash(input);
@@ -232,27 +327,54 @@ export async function createActionGateway(options) {
                 if (!existing)
                     await allowance.register(port, operation);
                 return { operation, actionProposal };
+            };
+            const prepared = protectedStorage ? await protectedStorage.exclusive(async (port, scope) => {
+                const existing = await scope.observe(async (view) => {
+                    await allowance.verifyManifest(view.state);
+                    return (await projectProtectedAccounting(view, projectId, operationKey)).selected?.value ?? null;
+                });
+                return prepare(port, existing);
+            }) : await released.state.exclusive(async (port) => {
+                await lockedReconciliationView(port);
+                await allowance.verifyManifest(port, 'initialize');
+                if (opened?.mode === 'absent') {
+                    // Bind this handle to the R1 manifest it just created, while it still owns S.
+                    const installed = await readTaskStoreMode(task.id, (await readModeEvidence()).evidence);
+                    if (installed.mode !== 'legacy' || installed.storeGeneration !== null)
+                        throw new LocalStoreError('stale-revision');
+                    opened = installed;
+                }
+                return prepare(port, await allowance.read(port, operationKey));
             });
             const value = prepared.operation;
             if (prepared.conflict)
                 return receipt(operationKey, { decision: 'CONFLICT', reason: 'operation-conflict' });
             if (value.phase !== 'pending')
                 return receipt(operationKey, undefined, true);
-            const prior = await storedApproval(value);
+            const prior = protectedStorage ? await protectedStorage.exclusive((_port, scope) => scope.observe(async (view) => {
+                const live = (await projectProtectedAccounting(view, projectId, operationKey)).selected?.value;
+                if (!live || live.phase !== 'pending')
+                    return null;
+                return protectedApproval(live, view);
+            })) : await storedApproval(value, released.state);
             if (prior?.decision?.decision === 'DENIED')
                 return receipt(operationKey, undefined, true);
             if (value.runId !== runId)
                 return receipt(operationKey, { decision: 'BLOCKED', reason: 'operation-bound-to-original-run' });
+            if (prior?.decision?.decision === 'APPROVED' && 'approvalComplete' in prior && !prior.approvalComplete) {
+                return receipt(operationKey, { decision: 'BLOCKED', reason: 'approval-history-incomplete' }, true);
+            }
             const { digestVersion } = value;
-            const hash = state.checksumFor(digestVersion);
+            const hash = (protectedStorage ?? released.state).checksumFor(digestVersion);
             let endorsed;
             const matches = (request) => endorsed?.digest === hash(request);
-            const gateway = createTrustedExecutionGateway({
+            const nativeOptions = {
                 digestVersion,
                 scope: { id: `scope-${hash(manifest)}`, revision: 1, projectId, taskId, runId: nativeRunId(runId), agentRef, expiresAt: task.expiresAt },
-                state, audit, agent, approverIds: [approverId], approvalLifetimeMs: 300_000, adapterTimeoutMs: timeoutMs,
+                agent, approverIds: [approverId], approvalLifetimeMs: 300_000, adapterTimeoutMs: timeoutMs,
                 host: {
                     actorId: agentRef.id, now, scopeIsCurrent: () => true,
+                    beforeDispatch: opened ? checkMode : undefined,
                     actionIsInScope: (item) => item.id === operationId(value.key) && hash(item) === value.proposalDigest,
                     captureDecision: async (request) => {
                         if (!endorsed || !matches(request))
@@ -261,7 +383,6 @@ export async function createActionGateway(options) {
                     },
                     verifyStoredDecision: (decision, request) => matches(request) && decision.approverId === approverId && decision.decision === endorsed?.decision,
                 },
-                admit: async (port, binding) => allowance.reserve(port, value.key, binding, digestVersion, await lockedReconciliationView(port)),
                 actions: [{ definition, profile, adapter: {
                             id: 'action-gateway-local-handler', revision,
                             invoke: async (context) => {
@@ -278,16 +399,29 @@ export async function createActionGateway(options) {
                                 return { status: 'unknown' };
                             },
                         } }],
-            });
+            };
+            const gateway = protectedStorage ? createProtectedExecutionGateway(nativeOptions, protectedStorage, value.key, capacityRefusalError)
+                : createTrustedExecutionGateway({ ...nativeOptions, ...released,
+                    admit: async (port, binding) => allowance.reserve(port, value.key, binding, digestVersion, await lockedReconciliationView(port)) });
             const id = operationId(value.key);
             try {
                 if (prepared.actionProposal)
                     await gateway.registerProposal(prepared.actionProposal);
                 const request = await gateway.requestApproval(id);
                 const requestDigest = hash(request);
-                const decision = await review(Object.freeze({ taskId: task.id, runId, operationKey, action,
+                const reviewRequest = Object.freeze({ taskId: task.id, runId, operationKey, action,
                     input: request.proposal.input.payload, amount: value.amount, unit: task.unit,
-                    cap: task.cap, requestId: request.id, requestDigest, expiresAt: request.expiresAt }));
+                    cap: task.cap, requestId: request.id, requestDigest, expiresAt: request.expiresAt });
+                let decision;
+                await checkMode();
+                try {
+                    decision = await review(reviewRequest);
+                }
+                catch (error) {
+                    if (!protectedStorage)
+                        throw error;
+                    return receipt(operationKey, { decision: 'BLOCKED', reason: 'storage-or-review-failure' });
+                }
                 if (decision === 'PENDING')
                     return receipt(operationKey);
                 if (decision !== 'APPROVED' && decision !== 'DENIED')
@@ -300,14 +434,24 @@ export async function createActionGateway(options) {
                 if (decision === 'DENIED')
                     return receipt(operationKey);
                 const result = await gateway.execute(id);
-                const latest = (await allowance.read(state, operationKey));
+                if (protectedStorage) {
+                    return receipt(operationKey, { decision: result.status === 'execution_unknown' ? 'UNKNOWN' : 'BLOCKED', reason: result.code });
+                }
+                const latest = (await allowance.read(released.state, operationKey));
                 if (latest.phase === 'pending') {
                     return receipt(operationKey, { decision: result.status === 'execution_unknown' ? 'UNKNOWN' : 'BLOCKED', reason: result.code });
                 }
                 return receipt(operationKey);
             }
             catch (error) {
-                const latest = (await allowance.read(state, operationKey));
+                if (protectedStorage) {
+                    if (error instanceof CapacityRefusal)
+                        return error.receipt;
+                    if (!(error instanceof ExecutionGatewayError))
+                        throw error;
+                    return receipt(operationKey, { decision: 'BLOCKED', reason: error.code });
+                }
+                const latest = (await allowance.read(released.state, operationKey));
                 if (latest.phase !== 'pending')
                     return receipt(operationKey, undefined, true);
                 return receipt(operationKey, { decision: 'BLOCKED', reason: error instanceof ExecutionGatewayError ? error.code : 'storage-or-review-failure' });

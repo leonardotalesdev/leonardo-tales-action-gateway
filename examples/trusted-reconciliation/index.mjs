@@ -54,7 +54,7 @@ function digest(domain, value) {
 try {
   await mkdir(directory, { mode: 0o700 })
   let approved
-  const gateway = await createActionGateway({
+  const options = {
     directory,
     task: { id: taskId, cap: 10, unit: 'rows', expiresAt: '2030-01-01T01:00:00.000Z' },
     approverId: 'demo-approver',
@@ -78,7 +78,8 @@ try {
         return { outcome: 'unknown' }
       },
     },
-  })
+  }
+  const gateway = await createActionGateway(options)
 
   assert.equal((await gateway.execute({ runId, operationKey, input })).decision, 'UNKNOWN')
   const original = await gateway.inspect(operationKey)
@@ -139,7 +140,8 @@ try {
   })
   const applied = await controller.reconcile(request)
   assert.deepEqual(applied, { status: 'applied', ...request, outcome: 'reconciled-effect' })
-  const settled = await gateway.inspect(operationKey)
+  const promotedGateway = await createActionGateway(options)
+  const settled = await promotedGateway.inspect(operationKey)
   assert.ok(settled)
   assert.equal(settled.decision, 'EXECUTED')
   assert.equal(settled.reason, 'reconciled-effect')
@@ -161,7 +163,7 @@ try {
   // Replay the reconciliation request only. The business operation stays closed.
   const replay = await reopened.reconcile(request)
   assert.deepEqual(replay, { ...applied, status: 'replayed' })
-  assert.deepEqual(await gateway.inspect(operationKey), settled)
+  assert.deepEqual(await promotedGateway.inspect(operationKey), settled)
   const finalCalls = await handlerCount()
   assert.deepEqual([resolverCalls, clockCalls, finalCalls], [0, 0, 1])
   console.log('replay', replay.status, 'resolver_calls', resolverCalls, 'clock_calls', clockCalls, 'handler_calls', finalCalls)

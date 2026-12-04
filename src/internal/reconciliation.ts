@@ -1,4 +1,4 @@
-import { createTaskAllowance, operationId } from './action-allowance.js'
+import { createTaskAllowance, operationId, type Operation } from './action-allowance.js'
 import type { ActionDefinition, ActionTarget } from './action-contract.js'
 import { computeSnapshotChecksum as digest, currentDigestVersion, legacyDigestVersion, type DigestVersion } from './digest.js'
 import { readExecutionAudit, type ExecutionAuditEvent, type ExecutionAuditPort } from './execution-audit.js'
@@ -7,7 +7,7 @@ import { validateExecutionState } from './execution-state.js'
 import { approvalDecisionId, parseApprovalDecision, parseApprovalRequest } from './gateway-approval.js'
 import type { ActionPolicyProfile, ExactActionBinding } from './gateway-contract.js'
 import { policyInput } from './gateway-policy.js'
-import { actionAllowanceKind, copyLocalJson, localId, localObject, taskManifestId, type LocalRecordPort } from './local-store.js'
+import { actionAllowanceKind, copyLocalJson, localId, localObject, taskManifestId, type LocalRecord, type LocalRecordPort } from './local-store.js'
 import { projectManifest, taskStoreIdentity } from './store-manifest.js'
 import { restoreRun, restoreTask } from './task-run-store.js'
 
@@ -120,7 +120,7 @@ export async function readReconciliationSubject(
 /** With a stored witness, verify the original prefix of an intact, replay-validated Run. */
 export async function reconstructReconciliationSubject(
   state: ReadState, audit: Pick<ExecutionAuditPort, 'read'>, projectId: string, operationKey: string,
-  runRevisionAtQualification?: number,
+  runRevisionAtQualification?: number, parseOperation?: (row: LocalRecord) => Operation,
 ): Promise<VerifiedSubject> {
   try {
     requireHistory(localId(operationKey) && localId(projectId))
@@ -139,7 +139,8 @@ export async function reconstructReconciliationSubject(
     const taskSpec = manifest.task
     const { taskId } = taskStoreIdentity(taskSpec.id)
     const allowance = createTaskAllowance(projectId, taskId, taskSpec.cap, manifest)
-    const operation = allowance.parseOperation(operationRow)
+    // The proof still hashes the original row payload, including any validated private policy marker.
+    const operation = (parseOperation ?? allowance.parseOperation)(operationRow)
     requireHistory(operation.key === operationKey)
     if (operation.phase !== 'held') return refuse('not-held')
 

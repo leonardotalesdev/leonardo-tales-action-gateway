@@ -1,5 +1,6 @@
 import { type ActionInput } from './action-contract.js';
 import { type RefusalBalance } from './action-allowance.js';
+import { type VerifyTaskCutover } from './local-store.js';
 import { type TaskSettings } from './store-manifest.js';
 type Decision = 'APPROVED' | 'DENIED' | 'PENDING';
 export type ActionReview = Readonly<{
@@ -54,6 +55,8 @@ export type ActionGatewayOptions = Readonly<{
     }>;
     approverId: string;
     review(request: ActionReview): Promise<Decision>;
+    /** Require an already activated Task store before ordinary initialization or business work. */
+    requireL1?: boolean;
     /** Original Node/ICU collation for v0.1.0 records, if different from the current default. */
     legacyDigestLocale?: string;
     now?(): string;
@@ -61,6 +64,15 @@ export type ActionGatewayOptions = Readonly<{
 }>;
 /** Trusted local host only. Expose a narrower input-only tool wrapper to an agent. */
 export declare function createActionGateway(options: ActionGatewayOptions): Promise<Readonly<{
+    inspect(operationKey: string): Promise<ActionReceipt | null>;
+    execute(intent: Readonly<{
+        runId: string;
+        operationKey: string;
+        input: ActionInput;
+    }>): Promise<ActionReceipt>;
+}>>;
+/** Internal I3 composition. The cutover verifier and protected store are mandatory. */
+export declare function createProtectedActionGateway(options: ActionGatewayOptions, verifyCutover: VerifyTaskCutover): Promise<Readonly<{
     inspect(operationKey: string): Promise<ActionReceipt | null>;
     execute(intent: Readonly<{
         runId: string;

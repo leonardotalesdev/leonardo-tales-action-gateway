@@ -23,6 +23,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test tests/*.test.mjs",
+    "test:published": "node scripts/test-published.mjs",
     "example": "node examples/row-export/index.mjs",
     "test:packed": "node scripts/test-packed.mjs",
     "prepack": "npm run build"

@@ -18,6 +18,16 @@ jobs:
         with:
           node-version: '22.18.0'
       - run: npm ci
-      - run: npm test
+      - name: Fetch the published v0.2.0 archive from npm
+        run: |
+          curl --disable --fail --silent --show-error --proto '=https' --retry 2 \
+            --output "$RUNNER_TEMP/leonardo-tales-action-gateway-0.2.0.tgz" \
+            'https://registry.npmjs.org/@leonardo-tales/action-gateway/-/action-gateway-0.2.0.tgz'
+      - name: Run the full suite with mandatory L1-16 and L1-22 checks
+        env:
+          ACTION_GATEWAY_V020_ARCHIVE: ${{ runner.temp }}/leonardo-tales-action-gateway-0.2.0.tgz
+        run: |
+          npm run build
+          npm run test:published -- tests/*.test.mjs
       - run: npm run typecheck
       - run: npm run test:packed

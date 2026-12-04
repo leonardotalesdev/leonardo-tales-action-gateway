@@ -1,13 +1,22 @@
 import { createTaskRunStore } from './task-run-store.js'
 import { createRun, transitionRun, getRunNextAction, type Run, type RunEvent, type Task } from './task-run.js'
 import { validateActionProposal, type ActionProposal, type ActionProposalInput } from './action-contract.js'
-import { createExecutionAuditStore, validateExecutionAuditEvent, type ExecutionAuditEvent } from './execution-audit.js'
+import { createExecutionAuditStore, readExecutionAuditBytes, validateExecutionAuditEvent, type ExecutionAuditEvent } from './execution-audit.js'
 import { computeSnapshotChecksum as digest, legacyDigestVersion, type DigestVersion, type SnapshotChecksum } from './digest.js'
-import { actionAllowanceKind, copyLocalJson, localId, localObject, localRevision, localTimestamp, type LocalRecord, type LocalRecordPort } from './local-store.js'
+import { actionAllowanceKind, copyLocalJson, localId, localObject, localRevision, localTimestamp, taskManifestId, LocalStoreError,
+  type LocalRecord, type LocalRecordPort, type ProtectedTaskEvidence, type ProtectedTaskScope } from './local-store.js'
 import { createExecutionStateStore, executionStateIdentity, validateExecutionState, type ExecutionBinding } from './execution-state.js'
 import { assessPolicy, policyInput } from './gateway-policy.js'
 import { reconciliationDecisionId } from './reconciliation-record.js'
-import { approvalDecisionId, approvalRequestId, makeApprovalRequest, parseApprovalDecision, parseApprovalRequest } from './gateway-approval.js'
+import { approvalDecisionId, approvalRequestId, makeApprovalRequest, nativeAuditEvent, parseApprovalDecision, parseApprovalRequest,
+  verifyOrderedApprovalHistory } from './gateway-approval.js'
+import { isProtectedOrdinaryStorage, type ProtectedOrdinaryStorage } from './protected-ordinary-storage.js'
+import { projectProtectedAccounting } from './protected-accounting.js'
+import { planOrdinaryAdmission, priceOrdinaryAppend, pricePreparation } from './ordinary-audit-capacity.js'
+import { validateAuditCapacityEvent } from './audit-capacity.js'
+import { nativeRunId, operationId } from './action-allowance.js'
+import { gatewayAgent, historicalDefinition, historicalProfile, reconstructReconciliationSubject } from './reconciliation.js'
+import { projectManifest, taskStoreIdentity } from './store-manifest.js'
 import {
   ExecutionGatewayError, type ExecutionGatewayOptions, type ExactActionBinding, type ExactApprovalDecision,
   type ExactApprovalRequest, type ExecutionAuthority, type ExecutionAdapterResult, type GatewayResult, type GatewayAction,
@@ -58,7 +67,7 @@ export function parseStoredProposal(record: LocalRecord, version: DigestVersion,
   return { proposal, taskRevision, binding, requestId }
 }
 
-function parseAttempt(record: LocalRecord, projectId: string, hash: SnapshotChecksum) {
+export function parseAttempt(record: LocalRecord, projectId: string, hash: SnapshotChecksum) {
   const raw = localObject(record.payload, ['schemaVersion', 'binding', 'phase', 'pendingEvents', 'result', 'createdAt'])
   const bound = localObject(raw.binding, ['projectId', 'taskId', 'runId', 'taskRevision', 'baseRunRevision', 'agentRef',
     'proposalRef', 'actionRef', 'proposalDigest', 'definitionDigest', 'policyProfileRef', 'policyInputDigest',
@@ -101,20 +110,73 @@ export async function readClosedExecution(port: Pick<LocalRecordPort, 'read' | '
 
 /** Native host factory only. No model, UI, provider, credentials or real adapter is installed here. */
 export function createTrustedExecutionGateway(options: ExecutionGatewayOptions) {
+  const { state, admit } = options
+  const audit = createExecutionAuditStore(options.audit, options.scope.projectId)
+  return createExecutionKernel(options, (version) => state.checksumFor(version), (work) =>
+    state.exclusive((port) => work(port, audit, undefined, admit && ((binding) => admit(port, binding)))))
+}
+
+type NativeOptions = Omit<ExecutionGatewayOptions, 'state' | 'audit' | 'admit'>
+type CapacityRefusalError = (view: ProtectedTaskEvidence, accounting: Awaited<ReturnType<typeof projectProtectedAccounting>>) => Promise<Error>
+type WithWriter = <T>(work: (port: LocalRecordPort, audit: ReturnType<typeof createExecutionAuditStore>,
+  scope?: ProtectedTaskScope, admit?: (binding: ExactActionBinding) => Promise<boolean>) => Promise<T>) => Promise<T>
+
+function copyGatewayAction(item: GatewayAction): GatewayAction {
+  return Object.freeze({
+    definition: copyLocalJson(item.definition) as GatewayAction['definition'],
+    profile: copyLocalJson(item.profile) as GatewayAction['profile'],
+    adapter: Object.freeze({ id: item.adapter.id, revision: item.adapter.revision, invoke: item.adapter.invoke }),
+  })
+}
+
+/** Internal ordinary producer. Storage is composed exclusively from a verified Task store. */
+export function createProtectedExecutionGateway(supplied: NativeOptions, storage: ProtectedOrdinaryStorage, operationKey: string,
+  capacityRefusalError?: CapacityRefusalError) {
+  const options: NativeOptions = {
+    ...supplied, scope: copyLocalJson(supplied.scope) as NativeOptions['scope'],
+    agent: copyLocalJson(supplied.agent) as NativeOptions['agent'],
+    approverIds: copyLocalJson(supplied.approverIds) as readonly string[],
+    actions: supplied.actions.map(copyGatewayAction),
+    host: Object.freeze({ ...supplied.host }),
+  }
+  if (!isProtectedOrdinaryStorage(storage) || options.scope.projectId !== storage.projectId
+    || !localId(operationKey) || options.host.actorId !== 'action-gateway-host' || options.approverIds.length !== 1) fail('invalid-record')
+  return createExecutionKernel(options, storage.checksumFor, (work) => storage.exclusive(async (port, scope) => {
+    await scope.observe(async ({ state }) => {
+      const manifest = await state.read(actionAllowanceKind, taskManifestId)
+      const row = await state.read(actionAllowanceKind, operationId(operationKey))
+      if (!manifest || !row || row.digestVersion !== options.digestVersion) fail('invalid-record')
+      const { configuration, storeGeneration } = projectManifest(manifest, storage.projectId, state.checksumFor)
+      const operation = row.payload as { key?: unknown; runId?: unknown }
+      if (!storeGeneration || operation.key !== operationKey || !localId(operation.runId)) fail('invalid-record')
+      const { taskId } = taskStoreIdentity(configuration.task.id)
+      const hash = state.checksumFor(row.digestVersion)
+      const expected = { id: `scope-${hash(configuration)}`, revision: 1, projectId: storage.projectId, taskId,
+        runId: nativeRunId(operation.runId), agentRef: gatewayAgent, expiresAt: configuration.task.expiresAt }
+      const [action] = options.actions
+      if (!same(options.scope, expected) || options.agent.id !== gatewayAgent.id || options.approverIds[0] !== configuration.approverId
+        || options.approvalLifetimeMs !== 300_000 || options.adapterTimeoutMs !== configuration.timeoutMs || options.actions.length !== 1
+        || !same(action.definition, historicalDefinition({ id: configuration.action, revision: configuration.revision }))
+        || !same(action.profile, historicalProfile) || action.adapter.id !== 'action-gateway-local-handler'
+        || action.adapter.revision !== configuration.revision) fail('invalid-record')
+    })
+    return work(port, createExecutionAuditStore({
+      read: () => scope.observe(async (view) => Buffer.from(view.journal()).toString('utf8')),
+      appendLine: scope.appendLine,
+    }, storage.projectId), scope)
+  }), operationKey, capacityRefusalError)
+}
+
+function createExecutionKernel(options: NativeOptions, checksumFor: LocalRecordPort['checksumFor'],
+  withWriter: WithWriter, protectedKey?: string,
+  capacityRefusalError: CapacityRefusalError = async () => new ExecutionGatewayError('audit-capacity-exhausted')) {
   const scope = copyLocalJson(options.scope) as ExecutionGatewayOptions['scope']
   const agent = copyLocalJson(options.agent) as ExecutionGatewayOptions['agent']
   const approvers = copyLocalJson(options.approverIds) as readonly string[]
   const host = options.host
-  const state = options.state
   const { digestVersion } = options
-  const hash = state.checksumFor(digestVersion)
-  const admit = options.admit
-  const audit = createExecutionAuditStore(options.audit, scope.projectId)
-  const actions = options.actions.map((item): GatewayAction => Object.freeze({
-    definition: copyLocalJson(item.definition) as GatewayAction['definition'],
-    profile: copyLocalJson(item.profile) as GatewayAction['profile'],
-    adapter: Object.freeze({ id: item.adapter.id, revision: item.adapter.revision, invoke: item.adapter.invoke }),
-  }))
+  const hash = checksumFor(digestVersion)
+  const actions = options.actions.map(copyGatewayAction)
   const nativeDecisions = new Map<string, string>()
   const authorities = new WeakMap<object, { identity: string; digest: string }>()
   let lastObservedTime: string | undefined
@@ -196,6 +258,7 @@ export function createTrustedExecutionGateway(options: ExecutionGatewayOptions) 
       executionId: identity.id, executionIdentity: identity.executionIdentity }) as ExactActionBinding
   }
   async function entry(port: LocalRecordPort, id: string): Promise<ProposalRecord> {
+    if (protectedKey !== undefined && id !== operationId(protectedKey)) fail('invalid-proposal')
     const record = await port.read('proposals', id)
     if (!record) fail('invalid-proposal')
     return parseStoredProposal(record, digestVersion, hash)
@@ -218,18 +281,30 @@ export function createTrustedExecutionGateway(options: ExecutionGatewayOptions) 
     if (!['continue', 'await-approval'].includes(getRunNextAction(work.run))) fail('run-not-ready')
     return { ...work, proposal, exact, action: registration(proposal) }
   }
-  async function advance(port: LocalRecordPort, run: Run, event: RunChange, id: string) {
+  async function advance(port: LocalRecordPort, run: Run, event: RunChange, id: string, occurredAt?: string) {
     const work = await workflow(port)
     const next = transitionRun(work.task.task, run, { ...event, id, projectId: run.projectId, taskId: run.taskId,
-      runId: run.id, expectedRevision: run.revision, occurredAt: now() } as RunEvent)
+      runId: run.id, expectedRevision: run.revision, occurredAt: occurredAt ?? now() } as RunEvent)
     if (next.status !== 'applied') fail('run-not-ready')
     await work.store.saveRun(next.run, run.revision)
     return next.run
   }
   function event(proposal: ActionProposal, type: ExecutionAuditEvent['type'], observationCode: string, occurredAt: string, actorId = host.actorId): ExecutionAuditEvent {
-    return validateExecutionAuditEvent({ schemaVersion: 'execution-audit-event/v0.1', id: `event-${digest([proposal.id, proposal.revision, type, observationCode])}`,
-      projectId: proposal.projectId, taskId: proposal.taskId, runId: proposal.runId, type, occurredAt,
-      actorId, observationCode, subjectRef: { kind: 'proposal', ...reference(proposal) } })
+    return nativeAuditEvent(proposal, type, observationCode, occurredAt, actorId)
+  }
+  async function ordered(writer: ProtectedTaskScope, proposal: ActionProposal, run: Run, requested: ExactApprovalRequest | null,
+    recorded: ExactApprovalDecision | null) {
+    return writer.observe(async (view) => verifyOrderedApprovalHistory(proposal, run, requested, recorded,
+      readExecutionAuditBytes(view.journal(), scope.projectId), approvers[0]))
+  }
+  async function price(writer: ProtectedTaskScope, value: ExecutionAuditEvent, claim?: 'result' | 'interruption') {
+    return writer.observe(async (view) => {
+      const accounting = await projectProtectedAccounting(view, scope.projectId, protectedKey)
+      const plan = priceOrdinaryAppend(view.journal(), scope.projectId, accounting, value, claim)
+      if (plan) return plan
+      if (claim) fail('audit-capacity-exhausted')
+      throw await capacityRefusalError(view, accounting)
+    })
   }
   async function request(port: LocalRecordPort, stored: ProposalRecord): Promise<ExactApprovalRequest | null> {
     const record = await port.read('approval-requests', stored.requestId)
@@ -278,28 +353,75 @@ export function createTrustedExecutionGateway(options: ExecutionGatewayOptions) 
     const id = reconciliationDecisionId({ projectId, taskId, operationKey, attemptId, executionIdentity })
     if (await port.read(actionAllowanceKind, id)) fail('reconciliation-required')
   }
-  async function markUnknown(port: LocalRecordPort, stored: ProposalRecord) {
+  async function markUnknown(port: LocalRecordPort, stored: ProposalRecord, occurredAt?: string) {
     await requireUnadjudicated(port, stored)
     const executions = createExecutionStateStore(port, scope.projectId, digestVersion)
     let execution = await executions.load(stored.binding.executionId)
-    if (execution?.status === 'proposed') execution = await executions.recordObservation(execution.id, execution.revision, 'execution_started', now())
-    if (execution?.status === 'execution_started') await executions.recordObservation(execution.id, execution.revision, 'execution_unknown', now())
+    if (execution?.status === 'proposed') execution = await executions.recordObservation(execution.id, execution.revision, 'execution_started', occurredAt ?? now())
+    if (execution?.status === 'execution_started') await executions.recordObservation(execution.id, execution.revision, 'execution_unknown', occurredAt ?? now())
     const work = await workflow(port)
     if (work.run.status === 'running' || (work.run.status === 'paused' && work.run.pausedFrom === 'running')) {
-      await advance(port, work.run, { type: 'block', actionRef: reference(stored.proposal) }, `block-${hash(stored.binding)}`)
+      await advance(port, work.run, { type: 'block', actionRef: reference(stored.proposal) }, `block-${hash(stored.binding)}`, occurredAt)
     }
     const attempt = await loadAttempt(port, stored.binding, digestVersion)
     if (attempt?.value.phase === 'reserved') await saveAttempt(port, stored.binding, { phase: 'reconciliation-required' })
   }
 
+  async function verifyCompletion(port: LocalRecordPort, writer: ProtectedTaskScope, stored: ProposalRecord, run: Run) {
+    await requireUnadjudicated(port, stored)
+    const attempt = await loadAttempt(port, stored.binding, digestVersion)
+    const work = await workflow(port)
+    if (attempt?.record.revision !== 2 || attempt.value.phase !== 'reserved' || attempt.value.result || attempt.value.pendingEvents.length
+      || work.run.revision !== run.revision || work.task.revision !== stored.taskRevision) fail('stale-context')
+    const execution = await createExecutionStateStore(port, scope.projectId, digestVersion).load(stored.binding.executionId)
+    if (execution?.status !== 'execution_started' || execution.executionIdentity !== stored.binding.executionIdentity) fail('stale-context')
+    const journal = await writer.observe(async (view) => readExecutionAuditBytes(view.journal(), scope.projectId))
+    const authority = journal.find(({ event: item }) => item.type === 'execution-authority-granted'
+      && item.subjectRef.kind === 'proposal' && item.subjectRef.id === stored.proposal.id)
+    if (!authority) fail('reconciliation-required')
+    return authority.event.occurredAt
+  }
+
+  async function verifyInterruption(port: LocalRecordPort, writer: ProtectedTaskScope, stored: ProposalRecord,
+    attempt: NonNullable<Awaited<ReturnType<typeof loadAttempt>>>, event: ExecutionAuditEvent) {
+    const work = await workflow(port)
+    if (attempt.value.phase === 'reserved') {
+      if (work.run.revision !== stored.binding.baseRunRevision + 2 || work.run.status !== 'running') fail('stale-context')
+      if (event.occurredAt < await verifyCompletion(port, writer, stored, work.run)) fail('expired')
+      await writer.observe(async (view) => {
+        const projection = await projectProtectedAccounting(view, scope.projectId, protectedKey)
+        if (projection.slots) return
+        const proof = await reconstructReconciliationSubject(view.state, { read: async () => Buffer.from(view.journal()).toString('utf8') },
+          scope.projectId, protectedKey!)
+        if (proof.status !== 'eligible' || proof.result.observedPrefix !== 'reserved' || event.occurredAt < proof.historicalFloor) {
+          fail('reconciliation-required')
+        }
+      })
+      return
+    }
+    if (attempt.record.revision !== 3 || attempt.value.result || attempt.value.pendingEvents.length) fail('reconciliation-required')
+    const execution = await createExecutionStateStore(port, scope.projectId, digestVersion).load(stored.binding.executionId)
+    const block = work.run.appliedEvents[stored.binding.baseRunRevision + 1]
+    if (execution?.status !== 'execution_unknown' || execution.revision !== 3 || block?.type !== 'block'
+      || block.id !== `block-${hash(stored.binding)}` || !same(block.actionRef, stored.binding.proposalRef)
+      || work.run.status !== 'blocked') fail('reconciliation-required')
+    if (event.occurredAt < block.occurredAt || event.occurredAt < execution.updatedAt) fail('expired')
+  }
+
   return Object.freeze({
     isExecutionAuthority: isAuthority,
     async registerProposal(value: unknown): Promise<ActionProposal> {
-      return state.exclusive(async (port) => {
+      return withWriter(async (port, _audit, writer) => {
         current()
         const work = await workflow(port)
         const proposal = normalize(value, work.task.task, work.run)
         actionCurrent(proposal)
+        if (writer) {
+          const pending = await writer.observe(async (view) =>
+            (await projectProtectedAccounting(view, scope.projectId, protectedKey)).selected?.value)
+          if (pending?.phase !== 'pending' || proposal.id !== operationId(pending.key)
+            || proposal.runRevision !== pending.runRevision || hash(proposal) !== pending.proposalDigest) fail('invalid-proposal')
+        }
         const exact = binding(proposal, work.task.revision)
         await otherPending(port, exact)
         const stored: ProposalRecord = { proposal, taskRevision: work.task.revision, binding: exact, requestId: approvalRequestId(exact, hash) }
@@ -314,28 +436,53 @@ export function createTrustedExecutionGateway(options: ExecutionGatewayOptions) 
       })
     },
     async requestApproval(id: string): Promise<ExactApprovalRequest> {
-      return state.exclusive(async (port) => {
+      return withWriter(async (port, audit, writer) => {
         const stored = await entry(port, id)
         const checked = await validateCurrent(port, stored)
         await approvalAdmission(port, checked.exact)
         if (assessPolicy(checked.proposal, checked.action.profile, false).decision === 'block') fail('blocked-policy')
         let requested = await request(port, stored)
+        const existing = requested
+        if (writer) {
+          const recorded = existing ? await decision(port, existing) : null
+          const history = await ordered(writer, checked.proposal, checked.run, existing, recorded)
+          if (recorded) {
+            if (recorded.decision === 'DENIED') fail('approval-denied')
+            if (now() >= existing!.expiresAt) fail('expired')
+            if (!history.approvalComplete) fail('approval-history-incomplete')
+            return existing!
+          }
+        }
+        let requestedEvent: ExecutionAuditEvent | undefined
         if (!requested) {
           const createdAt = now()
+          if (writer && (createdAt < checked.proposal.createdAt || createdAt < checked.run.updatedAt)) fail('expired')
           const expiresAt = new Date(Math.min(Date.parse(scope.expiresAt), Date.parse(createdAt) + options.approvalLifetimeMs)).toISOString()
           requested = makeApprovalRequest(checked.exact, checked.proposal, createdAt, expiresAt, hash)
+          if (writer) {
+            requestedEvent = event(checked.proposal, 'approval-requested', 'exact-action-requested', requested.createdAt)
+            await price(writer, requestedEvent)
+          }
           await port.create({ kind: 'approval-requests', id: requested.id, projectId: scope.projectId, revision: 1, payload: requested, digestVersion })
         }
-        if (now() >= requested.expiresAt) fail('expired')
-        if (checked.run.revision === checked.proposal.runRevision) {
-          await advance(port, checked.run, { type: 'await-approval', actionRef: reference(checked.proposal) }, `await-${digest(requested.id)}`)
+        const requestTime = now()
+        if (requestTime >= requested.expiresAt
+          || (writer && (requestTime < requested.createdAt || requestTime < checked.run.updatedAt))) fail('expired')
+        if (writer && existing) {
+          requestedEvent = event(checked.proposal, 'approval-requested', 'exact-action-requested', requested.createdAt)
+          await price(writer, requestedEvent)
         }
-        await audit.append(event(checked.proposal, 'approval-requested', 'exact-action-requested', requested.createdAt))
+        if (checked.run.revision === checked.proposal.runRevision) {
+          const waitedAt = writer ? now() : undefined
+          if (waitedAt !== undefined && waitedAt < checked.run.updatedAt) fail('expired')
+          await advance(port, checked.run, { type: 'await-approval', actionRef: reference(checked.proposal) }, `await-${digest(requested.id)}`, waitedAt)
+        }
+        await audit.append(requestedEvent ?? event(checked.proposal, 'approval-requested', 'exact-action-requested', requested.createdAt))
         return requested
       })
     },
     async captureApproval(id: string): Promise<ExactApprovalDecision> {
-      const requested = await state.exclusive(async (port) => {
+      const requested = await withWriter(async (port, _audit, writer) => {
         current()
         const row = await port.read('approval-requests', id)
         if (!row || row.digestVersion !== digestVersion) fail('invalid-approval')
@@ -345,13 +492,17 @@ export function createTrustedExecutionGateway(options: ExecutionGatewayOptions) 
         await approvalAdmission(port, checked.exact)
         const value = parseApprovalRequest(row.payload, stored.binding, stored.proposal, hash)
         if (now() >= value.expiresAt) fail('expired')
+        if (writer) {
+          if (await decision(port, value)) fail('invalid-approval')
+          if (!(await ordered(writer, checked.proposal, checked.run, value, null)).requestAnchored) fail('approval-history-incomplete')
+        }
         return value
       })
       if (!host.captureDecision) fail('invalid-approval')
       const supplied = localObject(copyLocalJson(await host.captureDecision(requested)), ['approverId', 'decision'])
       if (!localId(supplied.approverId) || !approvers.includes(supplied.approverId)
         || !['APPROVED', 'DENIED'].includes(supplied.decision as string)) fail('invalid-approval')
-      return state.exclusive(async (port) => {
+      return withWriter(async (port, audit, writer) => {
         current()
         const stored = await entry(port, requested.proposal.id)
         const checked = await validateCurrent(port, stored)
@@ -362,13 +513,22 @@ export function createTrustedExecutionGateway(options: ExecutionGatewayOptions) 
           requestId: requested.id, requestDigest: hash(requested), bindingDigest: hash(requested.binding),
           approverId: supplied.approverId, decision: supplied.decision, decidedAt: now() }, requested, hash)
         if (await decision(port, requested)) fail('invalid-approval')
+        const recordedEvent = () => event(checked.proposal, 'approval-recorded',
+          value.decision === 'APPROVED' ? 'exact-action-approved' : 'exact-action-denied', value.decidedAt, value.approverId)
+        const protectedEvent = writer ? recordedEvent() : undefined
+        if (writer) {
+          if (!(await ordered(writer, checked.proposal, checked.run, currentRequest, null)).requestAnchored) fail('approval-history-incomplete')
+          if (value.decidedAt < checked.run.updatedAt) fail('expired')
+          await price(writer, protectedEvent!)
+        }
         await port.create({ kind: 'approval-decisions', id: value.id, projectId: scope.projectId, revision: 1, payload: value, digestVersion })
         nativeDecisions.set(value.id, hash(value))
         if (checked.run.status === 'awaiting-approval') {
           await advance(port, checked.run, { type: 'resolve-approval', actionRef: reference(checked.proposal),
-            approvalRef: { id: value.id, revision: 1 }, outcome: value.decision === 'APPROVED' ? 'approved' : 'denied' }, `resolve-${digest(value.id)}`)
+            approvalRef: { id: value.id, revision: 1 }, outcome: value.decision === 'APPROVED' ? 'approved' : 'denied' },
+            `resolve-${digest(value.id)}`, writer ? value.decidedAt : undefined)
         }
-        await audit.append(event(checked.proposal, 'approval-recorded', value.decision === 'APPROVED' ? 'exact-action-approved' : 'exact-action-denied', value.decidedAt, value.approverId))
+        await audit.append(protectedEvent ?? recordedEvent())
         return value
       })
     },
@@ -377,7 +537,7 @@ export function createTrustedExecutionGateway(options: ExecutionGatewayOptions) 
       let token: ExecutionAuthority | undefined
       let reservationCreated = false
       try {
-        const prepared = await state.exclusive(async (port) => {
+        const prepared = await withWriter(async (port, audit, writer, admit) => {
           stored = await entry(port, id)
           const prior = await loadAttempt(port, stored.binding, digestVersion)
           if (prior) {
@@ -396,7 +556,32 @@ export function createTrustedExecutionGateway(options: ExecutionGatewayOptions) 
             verifyDecision(approved, requested)
           }
           if (assessPolicy(checked.proposal, checked.action.profile, !!approved).decision !== 'allow') fail('blocked-policy')
-          if (admit && await admit(port, checked.exact) !== true) fail('task-limit')
+          function preparation(occurredAt: string) {
+            return [event(checked.proposal, 'action-proposed', 'registered-proposal', checked.proposal.createdAt),
+              event(checked.proposal, 'policy-evaluated', approved ? 'exact-approval-policy-allow' : 'policy-allow', occurredAt),
+              ...(requested && approved ? [event(checked.proposal, 'approval-requested', 'exact-action-requested', requested.createdAt),
+                event(checked.proposal, 'approval-recorded', 'exact-action-approved', approved.decidedAt, approved.approverId)] : []),
+              event(checked.proposal, 'execution-started', 'reserved-before-adapter', occurredAt)]
+          }
+          const preparedAt = writer ? now() : undefined
+          if (writer) {
+            if (!requested || !approved) fail('approval-required')
+            if (!(await ordered(writer, checked.proposal, checked.run, requested, approved)).approvalComplete) fail('approval-history-incomplete')
+            if (preparedAt! < checked.run.updatedAt || preparedAt! >= requested.expiresAt) fail('expired')
+            const [proposed, policy, , , started] = preparation(preparedAt!)
+            // The authority body uses a same-width time for pricing only. The
+            // live time is sampled and verified when the authority is written.
+            const authoritySize = event(checked.proposal, 'execution-authority-granted', 'ephemeral-permit-created', preparedAt!)
+            const plan = await writer.observe(async (view) => {
+              const projection = await projectProtectedAccounting(view, scope.projectId, protectedKey)
+              const bytes = pricePreparation(view.journal(), scope.projectId, checked.exact, [proposed, policy, started, authoritySize])
+              const admission = planOrdinaryAdmission(projection, checked.exact, bytes)
+              if (admission.kind === 'audit-capacity-exhausted') throw await capacityRefusalError(view, projection)
+              return admission
+            })
+            await port.save(plan.record, 1)
+            if (plan.kind === 'task-limit') fail('task-limit')
+          } else if (admit && await admit(checked.exact) !== true) fail('task-limit')
           let run = checked.run
           if (run.status === 'awaiting-approval') {
             if (!approved) fail('approval-required')
@@ -406,29 +591,35 @@ export function createTrustedExecutionGateway(options: ExecutionGatewayOptions) 
           const executions = createExecutionStateStore(port, scope.projectId, digestVersion)
           let execution = await executions.load(checked.exact.executionId)
           if (execution && execution.status !== 'proposed') fail(execution.status === 'execution_unknown' || execution.status === 'reconciliation_required' ? 'reconciliation-required' : 'replay')
-          if (!execution) execution = await executions.create(executionBinding(checked.exact), now())
+          if (!execution) execution = await executions.create(executionBinding(checked.exact), preparedAt ?? now())
           if (execution.proposalDigest !== checked.exact.proposalDigest || execution.executionIdentity !== checked.exact.executionIdentity) fail('stale-context')
-          const occurredAt = now()
-          const pendingEvents = [event(checked.proposal, 'action-proposed', 'registered-proposal', checked.proposal.createdAt),
-            event(checked.proposal, 'policy-evaluated', approved ? 'exact-approval-policy-allow' : 'policy-allow', occurredAt),
-            ...(requested && approved ? [event(checked.proposal, 'approval-requested', 'exact-action-requested', requested.createdAt),
-              event(checked.proposal, 'approval-recorded', 'exact-action-approved', approved.decidedAt, approved.approverId)] : []),
-            event(checked.proposal, 'execution-started', 'reserved-before-adapter', occurredAt)]
+          const occurredAt = preparedAt ?? now()
+          const pendingEvents = preparation(occurredAt)
           const attempt: Attempt = { schemaVersion: 'gateway-attempt/v0.1', binding: checked.exact,
             phase: 'reserved', pendingEvents, result: null, createdAt: occurredAt }
           await port.create({ kind: 'gateway-attempts', id: execution.id, projectId: scope.projectId, revision: 1, payload: attempt, digestVersion })
           reservationCreated = true
           await executions.recordObservation(execution.id, 1, 'execution_started', occurredAt)
-          for (const value of pendingEvents) await audit.append(value)
+          for (const value of pendingEvents) {
+            // The persisted list retains its historical shape. The two
+            // approval bodies were already verified in place before T4.
+            if (!writer || (value.type !== 'approval-requested' && value.type !== 'approval-recorded')) await audit.append(value)
+          }
           await saveAttempt(port, checked.exact, { pendingEvents: [] })
           actionCurrent(checked.proposal)
           if (requested && approved) verifyDecision(approved, requested)
           token = Object.freeze({ kind: 'execution-authority', executionIdentity: execution.executionIdentity,
             proposalDigest: checked.exact.proposalDigest }) as ExecutionAuthority
           authorities.set(token, { identity: execution.executionIdentity, digest: checked.exact.proposalDigest })
-          await audit.append(event(checked.proposal, 'execution-authority-granted', 'ephemeral-permit-created', now()))
+          const authority = event(checked.proposal, 'execution-authority-granted', 'ephemeral-permit-created', now())
+          if (writer) {
+            if (authority.occurredAt >= requested!.expiresAt) fail('expired')
+            validateAuditCapacityEvent(authority)
+          }
+          await audit.append(authority)
           return { checked, run, requested, approved, execution }
         })
+        if (host.beforeDispatch) await host.beforeDispatch()
         actionCurrent(prepared.checked.proposal)
         if (prepared.requested && prepared.approved) verifyDecision(prepared.approved, prepared.requested)
         const controller = new AbortController()
@@ -443,32 +634,53 @@ export function createTrustedExecutionGateway(options: ExecutionGatewayOptions) 
           })]))
         } catch { observed = { status: 'unknown' } }
         finally { if (timer) clearTimeout(timer); if (token) authorities.delete(token) }
+        if (protectedKey !== undefined && observed.status !== 'unknown'
+          && (observed.evidenceRef.revision !== 1 || (observed.status === 'confirmed-failure' && observed.effect !== 'not-performed'))) {
+          fail('invalid-record')
+        }
         if (observed.status === 'unknown') {
-          await state.exclusive(async (port) => {
-            await markUnknown(port, stored!)
-            await audit.append(event(stored!.proposal, 'execution-result-recorded', 'execution-unknown', now()))
+          await withWriter(async (port, audit, writer) => {
+            const result = writer ? event(stored!.proposal, 'execution-result-recorded', 'execution-unknown', now()) : undefined
+            if (writer && result) {
+              if (result.occurredAt < await verifyCompletion(port, writer, stored!, prepared.run)) fail('expired')
+              await price(writer, result, 'result')
+            }
+            await markUnknown(port, stored!, result?.occurredAt)
+            await audit.append(result ?? event(stored!.proposal, 'execution-result-recorded', 'execution-unknown', now()))
           })
           return { status: 'execution_unknown', code: 'adapter-ambiguous', executionId: stored!.binding.executionId }
         }
-        await state.exclusive(async (port) => {
+        await withWriter(async (port, audit, writer) => {
           await requireUnadjudicated(port, stored!)
+          const result = writer ? event(stored!.proposal, 'execution-result-recorded', observed.status, now()) : undefined
+          if (writer && result) {
+            if (result.occurredAt < await verifyCompletion(port, writer, stored!, prepared.run)) fail('expired')
+            await price(writer, result, 'result')
+          }
           await saveAttempt(port, stored!.binding, { result: observed })
           const executions = createExecutionStateStore(port, scope.projectId, digestVersion)
-          await executions.recordObservation(stored!.binding.executionId, 2, observed.status === 'confirmed-success' ? 'executed' : 'failed', now())
+          await executions.recordObservation(stored!.binding.executionId, 2, observed.status === 'confirmed-success' ? 'executed' : 'failed',
+            result?.occurredAt ?? now())
           const work = await workflow(port)
           if (work.run.revision !== prepared.run.revision || work.task.revision !== stored!.taskRevision) fail('stale-context')
           await advance(port, work.run, observed.status === 'confirmed-success'
             ? { type: 'checkpoint', checkpoint: { step: work.run.checkpoint.step + 1, artifactIds: work.run.checkpoint.artifactIds } }
-            : { type: 'fail' }, `result-${hash(stored!.binding)}`)
-          await audit.append(event(stored!.proposal, 'execution-result-recorded', observed.status, now()))
+            : { type: 'fail' }, `result-${hash(stored!.binding)}`, result?.occurredAt)
+          await audit.append(result ?? event(stored!.proposal, 'execution-result-recorded', observed.status, now()))
           await saveAttempt(port, stored!.binding, { phase: 'closed', pendingEvents: [] })
         })
         return { status: observed.status === 'confirmed-success' ? 'executed' : 'failed', code: observed.status,
           executionId: stored!.binding.executionId }
       } catch (error) {
         if (token) authorities.delete(token)
+        // The ordinary protected caller resolves business outcomes by a fresh
+        // fenced read. Never downgrade a possibly durable completion here.
+        if (protectedKey !== undefined && !(error instanceof ExecutionGatewayError)) throw error
+        if (protectedKey !== undefined && reservationCreated) {
+          return { status: 'execution_unknown', code: code(error), executionId: stored!.binding.executionId }
+        }
         if (stored && reservationCreated) {
-          try { await state.exclusive((port) => markUnknown(port, stored!)) } catch { /* Durable reservation still blocks all replay. */ }
+          try { await withWriter((port) => markUnknown(port, stored!)) } catch { /* Durable reservation still blocks all replay. */ }
           return { status: 'execution_unknown', code: code(error), executionId: stored.binding.executionId }
         }
         return { status: code(error) === 'reconciliation-required' ? 'execution_unknown' : 'refused', code: code(error),
@@ -477,12 +689,30 @@ export function createTrustedExecutionGateway(options: ExecutionGatewayOptions) 
     },
     /** Native recovery observation after the host establishes that the old worker was interrupted. Never dispatches. */
     async recordInterrupted(id: string): Promise<GatewayResult> {
-      return state.exclusive(async (port) => {
+      return withWriter(async (port, audit, writer) => {
         const stored = await entry(port, id)
         const attempt = await loadAttempt(port, stored.binding, digestVersion)
         if (!attempt || attempt.value.phase === 'closed') fail('replay')
-        await markUnknown(port, stored)
-        await audit.append(event(stored.proposal, 'reconciliation-started', 'interrupted-worker-no-retry', now()))
+        const interruption = writer ? event(stored.proposal, 'reconciliation-started', 'interrupted-worker-no-retry', now()) : undefined
+        if (writer && interruption) {
+          await requireUnadjudicated(port, stored)
+          await verifyInterruption(port, writer, stored, attempt, interruption)
+          const plan = await price(writer, interruption, 'interruption')
+          const appendBytes = plan.appendBytes
+          if (appendBytes && attempt.value.phase === 'reconciliation-required') {
+            await writer.observe(async (view) => {
+              // Only the journal changes on this prefix. Validate the exact
+              // prospective line against the existing state before writing.
+              await projectProtectedAccounting({ ...view, journal: () => Buffer.concat([view.journal(), appendBytes]) },
+                scope.projectId, protectedKey)
+            })
+          }
+          if (appendBytes && attempt.value.phase === 'reserved') await markUnknown(port, stored, interruption.occurredAt)
+          if (appendBytes) await audit.append(interruption)
+          return { status: 'execution_unknown', code: 'reconciliation-required', executionId: stored.binding.executionId }
+        }
+        await markUnknown(port, stored, interruption?.occurredAt)
+        await audit.append(interruption ?? event(stored.proposal, 'reconciliation-started', 'interrupted-worker-no-retry', now()))
         return { status: 'execution_unknown', code: 'reconciliation-required', executionId: stored.binding.executionId }
       })
     },

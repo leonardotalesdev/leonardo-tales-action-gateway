@@ -52,6 +52,8 @@ export type GatewayAction = Readonly<{ definition: ActionDefinition; profile: Ac
 export type TrustedGatewayHost = Readonly<{
   actorId: string
   now(): string
+  /** Recheck the ordinary handle after writer exit and before the final synchronous authority checks. */
+  beforeDispatch?(): Promise<void>
   /** Current native scope/revocation fact, not a model-authored permission decision. */
   scopeIsCurrent(scope: GatewayScope): boolean
   /** Native target/data-scope fact. Structural proposal validity alone does not establish it. */
@@ -70,7 +72,8 @@ export type ExecutionGatewayOptions = Readonly<{
   admit?(port: LocalLockedRecordPort, binding: ExactActionBinding): Promise<boolean>
 }>
 export type GatewayErrorCode = 'invalid-record' | 'invalid-proposal' | 'invalid-policy' | 'blocked-policy'
-  | 'approval-required' | 'approval-denied' | 'invalid-approval' | 'expired' | 'stale-context'
+  | 'approval-required' | 'approval-denied' | 'approval-history-incomplete' | 'audit-capacity-exhausted'
+  | 'invalid-approval' | 'expired' | 'stale-context'
   | 'scope-denied' | 'run-not-ready' | 'replay' | 'reconciliation-required' | 'storage-failure' | 'task-limit'
 export class ExecutionGatewayError extends Error {
   readonly code: GatewayErrorCode

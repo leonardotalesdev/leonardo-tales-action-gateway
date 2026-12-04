@@ -1,6 +1,6 @@
 # Leonardo Tales Action Gateway
 
-Action Gateway guards consequential tool calls with exact approval, a Task-wide allowance, and inspectable local receipts. It exports `createActionGateway` for ordinary execution and `createTrustedReconciliationHost` for adjudicating eligible ambiguous attempts. Both run on Linux with Node.js 22.18.0 or later.
+Action Gateway guards consequential tool calls with exact approval, a Task-wide allowance, and inspectable local receipts. It exports `createActionGateway` for ordinary execution and `createTrustedReconciliationHost` for adjudicating eligible ambiguous attempts. A maintenance host can use `activateTaskStoreL1` for an existing revision-2 Task store or `provisionTaskStoreL1` to prepare an empty store. It runs on Linux with Node.js 22.18.0 or later.
 
 ## Try ordinary execution
 
@@ -69,7 +69,7 @@ Trusted reconciliation requires separate host authorization. The application aut
 
 ## Use trusted reconciliation
 
-Open the same directory and logical `taskId` after offline Task manifest promotion. `createTrustedReconciliationHost` validates the store prerequisites and fixes the actor for that controller. The `now` callback synchronously returns a trusted UTC ISO timestamp with milliseconds. The optional `legacyDigestLocale` is a construction setting.
+Open the same directory and logical `taskId` after offline Task manifest promotion. `createTrustedReconciliationHost` validates the store prerequisites and fixes the actor for that controller. Revision 2 uses the existing reconciliation path. A verified revision 3 always uses protected reconciliation and its recorded legacy locale. Set `requireL1: true` to require revision 3 at construction. An absent Task store or a verified revision 1 or 2 then rejects with `l1-activation-required` before evidence resolution. Reopen the controller after a change of mode or generation. The `now` callback synchronously returns a trusted UTC ISO timestamp with milliseconds. The optional `legacyDigestLocale` is a construction setting for legacy history.
 
 ```ts
 import { createTrustedReconciliationHost } from '@leonardo-tales/action-gateway'
@@ -122,7 +122,10 @@ A timeout, cancellation, worker exit, process crash, HTTP failure, provider “n
 | Eligibility or conflict | `ineligible`, `stale-state`, `request-conflict`, `attempt-conflict` |
 | Resolver or evidence | `resolver-timeout`, `resolver-failed`, `invalid-assessment`, `evidence-mismatch` |
 | Clock or integrity | `invalid-clock`, `corrupt-storage` |
+| Revision 3 audit capacity | `audit-capacity-exhausted` |
 | Contention or persistence | `store-busy`, `write-uncertain`, `storage-failure`, `internal-failure` |
+
+Handle `audit-capacity-exhausted` in exhaustive TypeScript switches over `TrustedReconciliationRefusalCode`. A verified revision 3 can return this code when a qualification has no reservation and its required event exceeds free audit space. The qualification and hold remain pending.
 
 - **Decision revision 1, `qualified`.** A persisted qualification cannot authorize application on its own. On restart the resolver runs again and must exactly re-attest the canonical assessment, including the original `qualifiedAt` and the same request, actor, evidence and subject binding. Different evidence or `unresolved` cannot apply the pending decision.
 - **Decision revision 2, `applied`.** When the durable record and its required history validate, an exact replay needs no provider, resolver, trusted clock, handler call or new accounting mutation. A changed binding for the same request ID conflicts. This replays a reconciliation receipt.
@@ -145,6 +148,42 @@ The first ordinary execution in a new Task initializes revision-1 Task state. Th
 
 Promotion atomically replaces the manifest, preserves its verified revision-1 history and leaves the other durable business and audit files byte-for-byte unchanged. It establishes a format and generation transition. Adjudication and accounting require the separate trusted reconciliation flow. Promotion gives no authority to retry an operation.
 
+## Activate L1 for an existing revision-2 Task
+
+The application that controls maintenance for the Task supplies `runInMaintenance`. It must stop new admission and automatic restarts, drain or terminate old review, dispatch, handler, result and resolver work, and establish that none can resume. The callback receives the frozen target directory and Task ID. For that exact target, call and await `work()` once while maintenance is held. If the host cannot establish maintenance, reject before calling `work`.
+
+```ts
+import { activateTaskStoreL1 } from '@leonardo-tales/action-gateway'
+
+const generation = await activateTaskStoreL1({
+  directory,
+  taskId,
+  runInMaintenance: (target, work) => host.runInMaintenance(target.directory, target.taskId, work),
+})
+```
+
+Here `host.runInMaintenance` is application code. Supply `legacyDigestLocale` if the R2 history requires its original collation. Activation replaces only the manifest and returns the existing generation after durable readback. A repeat verifies the installed revision-3 commitments and returns the same generation without rewriting the manifest. Reopen the Gateway and trusted controller after activation. On `write-uncertain`, keep admission and automatic restarts disabled through verified recovery, even if the revision-3 manifest is visible.
+
+## Prepare an empty L1 Task store
+
+`provisionTaskStoreL1` takes the complete Task configuration that the Gateway will use. Start with a private directory owned by the process user and mode `0700`. The host must close admission, disable automatic restarts, and drain or terminate old work and verify it cannot resume. Its `runInMaintenance` must call and await `work()` once for the supplied target, holding that same scope from the initial inventory through durable revision-3 readback.
+
+```ts
+import { provisionTaskStoreL1, type TaskStoreProvisioningOptions } from '@leonardo-tales/action-gateway'
+
+const options: TaskStoreProvisioningOptions = {
+  directory,
+  configuration: {
+    task: { id: taskId, cap: 10, unit: 'rows', expiresAt },
+    action: 'customer.export', revision: 1, approverId: operatorId, timeoutMs: 10_000,
+  },
+  runInMaintenance: (target, work) => host.runInMaintenance(target.directory, target.taskId, work),
+}
+const generation = await provisionTaskStoreL1(options)
+```
+
+Preparation installs only the Task manifest and returns its verified generation. After an interruption it can resume from a matching revision 1 or 2 with empty work history. Supply `expectedGeneration` when resuming a known revision-2 or revision-3 lineage. A matching empty revision 3 returns the same generation without rewriting the manifest. A different configuration or existing work history blocks preparation. On `write-uncertain`, the host must keep admission and automatic restarts closed until it verifies recovery.
+
 ## Crash, incomplete history and uncertain writes
 
 `UNKNOWN` with `reconciliation-required` warrants inspection. Only fully recorded eligible ambiguous attempts can be reconciled. `reserved` histories remain ineligible even after promotion. A crash before attempt creation may retain a hold. An interruption before proposal persistence can also leave an ineligible pending history with recorded digests but no stored preimage. When that pending operation resumes under ordinary approval semantics, the Gateway verifies the supplied input and recomputed proposal against those digests.
@@ -157,9 +196,11 @@ Ordinary writers can fail with `locked`. The trusted controller distinguishes `s
 
 New `utf16-v1` digests use compact UTF-8 JSON and UTF-16 key ordering with JavaScript's numeric array-index key ordering. They require no ambient legacy locale. The ordinary Gateway can read legacy `v0.1.0` records with its default Node/ICU collation when that reproduces their checksums. Historical checksums and exact approval bindings are retained. Stop `v0.1.0` writers before upgrading. They cannot read records in the later envelope format.
 
-Promotion and trusted reconciliation require one explicit original compatible collation when legacy history needs it. Supply `--legacy-digest-locale` to the promotion CLI and `legacyDigestLocale` when constructing the trusted controller. The ordinary Gateway also accepts `legacyDigestLocale` for historical reads. The strict recovery path uses no ambient fallback, locale guessing or per-request override. Incompatible evidence fails closed. Redundant default-script forms such as `en-Latn-GB` may fail closed even where the simpler `en-GB` form works. Use only a collation known to reproduce the historical digests. Preserve the directory for investigation if the original collation cannot be reproduced.
+Promotion and trusted reconciliation require the original compatible collation when legacy history needs it. Supply `--legacy-digest-locale` to the promotion CLI and `legacyDigestLocale` when constructing a revision-2 trusted controller. A revision-3 controller reads the locale from its verified manifest. The ordinary Gateway also accepts `legacyDigestLocale` for historical reads. The strict recovery path uses no ambient fallback, locale guessing or per-request override. Incompatible evidence fails closed. Redundant default-script forms such as `en-Latn-GB` may fail closed even where the simpler `en-GB` form works. Use only a collation known to reproduce the historical digests. Preserve the directory for investigation if the original collation cannot be reproduced.
 
 **After Task manifest revision-2 promotion, do not resume normal operation with published `0.1.1`.** The old binary refuses known-key inspection, replay and fresh execution when they reach the manifest fence. Factory construction can still succeed and create missing directories. An absent-key inspection can return `null` and execution can briefly take a writer lock. This fence provides neither a supported downgrade procedure nor mixed-version writer safety.
+
+After L1 activation to Task manifest revision 3, the ordinary Gateway factory in published `0.2.0` can still construct a Gateway instance. Both newly opened Gateways and those opened before activation reject the tested `inspect` and `execute` calls with `invalid-store-manifest`. Successful construction is not evidence of a supported downgrade or safe mixed-version operation. [Ordinary Gateway compatibility test](https://github.com/leonardotalesdev/leonardo-tales-action-gateway/blob/456bcb60442b76999ec130bc2a16e4d20fe5bf2a/tests/i5-l1-16-ordinary.test.mjs)
 
 ## Scope and non-goals
 
@@ -176,11 +217,20 @@ npm run typecheck
 npm run test:packed
 ```
 
+To run the required L1-16 and L1-22 process tests offline, build the checkout and supply the published npm tarball:
+
+```sh
+npm run build
+ACTION_GATEWAY_V020_ARCHIVE=/absolute/path/leonardo-tales-action-gateway-0.2.0.tgz npm run test:published
+```
+
+CI downloads that exact release into the runner's temporary directory. The test runner checks the compressed bytes against the SHA-512 pinned from the Core publication record before any extraction or installation. A missing archive, a digest mismatch, or a required scenario that fails to run and pass fails the job. Local `npm test` uses the same archive when supplied and skips the published-release checks when the variable is unset. It runs without downloading the release.
+
 The package ships compiled ESM and TypeScript declarations and has zero runtime npm dependencies. The packed verifier installs the local archive offline into a disposable consumer with an empty npm cache, compiles a strict TypeScript import, checks public entry points and the installed promotion executable, and runs both installed examples. To retain the verified archive, pass one new absolute `.tgz` path in an existing directory outside the checkout to `npm run test:packed -- /absolute/external/path/action-gateway-0.2.0.tgz`.
 
 ## Version and distribution
 
-`0.2.0` is a local, unpublished candidate. Compared with published `0.1.1`, it introduces explicit offline Task store promotion and trusted-host reconciliation for eligible attempts. Both installed examples and the compatibility checks are exercised by the packed verifier. The public API and local process proofs are scoped to the model above.
+Version `0.2.0` is [published on npm](https://github.com/leonardotalesdev/leonardo-tales-action-gateway/releases/tag/v0.2.0#npm). Compared with published `0.1.1`, it introduces explicit offline Task store promotion and trusted-host reconciliation for eligible attempts. The L1 changes described here have not been published to npm. Both installed examples and the compatibility checks are exercised by the packed verifier. The public API and local process proofs are scoped to the model above.
 
 Extracted from the Leonardo Tales Core governance and execution research program. Maintained by Hakan Demirci. Copyright 2026 Hakan Demirci for maintainer-owned Action Gateway contributions.
 

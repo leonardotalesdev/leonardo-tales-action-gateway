@@ -59,7 +59,7 @@ async function command(expectedType, report) {
 }
 
 function pauseInWriter() {
-  process.send({ type: 'writer-held', clockCalls })
+  process.send({ type: 'writer-held', resolverCalls, clockCalls, installs })
   const byte = Buffer.alloc(1)
   const wait = new Int32Array(new SharedArrayBuffer(4))
   const deadline = performance.now() + 15_000
@@ -120,7 +120,7 @@ async function run() {
   const receipt = await controller.reconcile(request)
   if (loseAcknowledgement) {
     assert.equal(receipt.status, 'applied')
-    await command('acknowledge', { type: 'durable-without-acknowledgement', installs })
+    await command('acknowledge', { type: 'durable-without-acknowledgement', resolverCalls, clockCalls, installs })
   }
   return receipt
 }

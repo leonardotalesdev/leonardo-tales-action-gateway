@@ -1,3 +1,4 @@
+import { type VerifyTaskCutover } from './local-store.js';
 type EvidenceRef = Readonly<{
     id: string;
     revision: number;
@@ -67,7 +68,7 @@ export type TrustedReconciliationAssessment = Readonly<AssessmentBasis & {
 }> | Readonly<{
     status: 'unresolved';
 }>;
-export type TrustedReconciliationRefusalCode = 'invalid-host-config' | 'invalid-request' | 'store-not-found' | 'unsafe-store' | 'promotion-required' | 'legacy-locale-required' | 'ineligible' | 'stale-state' | 'request-conflict' | 'attempt-conflict' | 'resolver-timeout' | 'resolver-failed' | 'invalid-assessment' | 'evidence-mismatch' | 'invalid-clock' | 'corrupt-storage' | 'store-busy' | 'write-uncertain' | 'storage-failure' | 'internal-failure';
+export type TrustedReconciliationRefusalCode = 'invalid-host-config' | 'invalid-request' | 'store-not-found' | 'unsafe-store' | 'promotion-required' | 'legacy-locale-required' | 'ineligible' | 'stale-state' | 'request-conflict' | 'attempt-conflict' | 'resolver-timeout' | 'resolver-failed' | 'invalid-assessment' | 'evidence-mismatch' | 'invalid-clock' | 'corrupt-storage' | 'audit-capacity-exhausted' | 'store-busy' | 'write-uncertain' | 'storage-failure' | 'internal-failure';
 type ReconciledOutcome = 'reconciled-effect' | 'reconciled-no-effect';
 export type TrustedReconciliationReceipt = Readonly<TrustedReconciliationRequest & {
     status: 'applied';
@@ -86,6 +87,8 @@ export type TrustedReconciliationHostOptions = Readonly<{
     directory: string;
     taskId: string;
     legacyDigestLocale?: string;
+    /** Require an activated Task store before opening the controller. */
+    requireL1?: boolean;
     host: Readonly<{
         actorId: string;
         now: () => string;
@@ -98,4 +101,17 @@ export type TrustedReconciliationHost = Readonly<{
 }>;
 /** Trusted local host only. Keep the controller outside model-facing tool registries. */
 export declare function createTrustedReconciliationHost(options: TrustedReconciliationHostOptions): Promise<TrustedReconciliationHost>;
+type QualificationResult = Readonly<{
+    status: 'qualified';
+}> | Extract<TrustedReconciliationReceipt, {
+    status: 'unresolved' | 'refused';
+}>;
+/** Internal T9 entry point for a durable qualification with the original hold. */
+export declare function createProtectedReconciliationQualifier(options: TrustedReconciliationHostOptions, verifyCutover: VerifyTaskCutover): Promise<Readonly<{
+    qualify: (value: TrustedReconciliationRequest) => Promise<QualificationResult>;
+}>>;
+/** Internal T9/T10 entry point for a verified protected store. */
+export declare function createProtectedReconciliationHost(options: TrustedReconciliationHostOptions, verifyCutover: VerifyTaskCutover): Promise<Readonly<{
+    reconcile: (value: TrustedReconciliationRequest) => Promise<TrustedReconciliationReceipt>;
+}>>;
 export {};
