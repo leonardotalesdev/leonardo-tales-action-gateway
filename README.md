@@ -150,6 +150,8 @@ Promotion atomically replaces the manifest, preserves its verified revision-1 hi
 
 ## Activate L1 for an existing revision-2 Task
 
+**Read before activation:** Installing or upgrading the package does not activate L1. Activation writes a revision-3 (R3) manifest for this Task. Before activation, stop older writers and automatic restarts and keep a separate pre-activation backup. After activation, use only an L1-capable runtime on that store. Do not reopen it with version `0.2.0`, mix old and new writers, or assume downgrading the package rolls back the store. Verify the transition before reopening admission. See [legacy and mixed-version compatibility](#legacy-and-mixed-version-compatibility).
+
 The application that controls maintenance for the Task supplies `runInMaintenance`. It must stop new admission and automatic restarts, drain or terminate old review, dispatch, handler, result and resolver work, and establish that none can resume. The callback receives the frozen target directory and Task ID. For that exact target, call and await `work()` once while maintenance is held. If the host cannot establish maintenance, reject before calling `work`.
 
 ```ts
@@ -230,7 +232,7 @@ The package ships compiled ESM and TypeScript declarations and has zero runtime 
 
 ## Version and distribution
 
-Version `0.2.0` is [published on npm](https://github.com/leonardotalesdev/leonardo-tales-action-gateway/releases/tag/v0.2.0#npm). Compared with published `0.1.1`, it introduces explicit offline Task store promotion and trusted-host reconciliation for eligible attempts. The L1 changes described here have not been published to npm. Both installed examples and the compatibility checks are exercised by the packed verifier. The public API and local process proofs are scoped to the model above.
+Version `0.2.0` is [published on npm](https://github.com/leonardotalesdev/leonardo-tales-action-gateway/releases/tag/v0.2.0#npm). Compared with published `0.1.1`, it introduces explicit offline Task store promotion and trusted-host reconciliation for eligible attempts. Version `0.3.0-rc.1` is a release candidate for the npm `next` tag, not the stable default. L1 still requires explicit per-Task activation or provisioning. Both installed examples and the compatibility checks are exercised by the packed verifier. The public API and local process proofs are scoped to the model above.
 
 Extracted from the Leonardo Tales Core governance and execution research program. Maintained by Hakan Demirci. Copyright 2026 Hakan Demirci for maintainer-owned Action Gateway contributions.
 

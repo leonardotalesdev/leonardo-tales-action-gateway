@@ -24,7 +24,7 @@ if (args.length === 1) {
 const scratch = await mkdtemp(join(tmpdir(), 'packed-action-gateway-'))
 const consumer = join(scratch, 'consumer')
 const name = '@leonardo-tales/action-gateway'
-const version = '0.2.0'
+const { version } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
 const rowExportExample = 'examples/row-export/index.mjs'
 const reconciliationExample = 'examples/trusted-reconciliation/index.mjs'
 const binName = 'lt-action-gateway-promote-r2'

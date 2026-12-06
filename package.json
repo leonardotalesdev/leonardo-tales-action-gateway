@@ -1,6 +1,6 @@
 {
   "name": "@leonardo-tales/action-gateway",
-  "version": "0.2.0",
+  "version": "0.3.0-rc.1",
   "private": false,
   "description": "Local TypeScript execution gateway for consequential AI agent actions with exact approval, Task-scoped limits, replay-safe execution, crash-aware recovery, and inspectable receipts.",
   "author": "Hakan Demirci",
@@ -10,7 +10,7 @@
   },
   "keywords": ["typescript", "ai-agents", "tool-execution", "approval", "replay-protection", "audit"],
   "license": "Apache-2.0",
-  "publishConfig": { "access": "public" },
+  "publishConfig": { "access": "public", "tag": "next" },
   "type": "module",
   "os": ["linux"],
   "engines": { "node": ">=22.18.0" },
