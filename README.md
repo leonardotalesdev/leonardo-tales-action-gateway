@@ -1,16 +1,26 @@
 # Leonardo Tales Action Gateway
 
-Action Gateway guards consequential tool calls with exact approval, a Task-wide allowance, and inspectable local receipts. It exports `createActionGateway` for ordinary execution and `createTrustedReconciliationHost` for adjudicating eligible ambiguous attempts. A maintenance host can use `activateTaskStoreL1` for an existing revision-2 Task store or `provisionTaskStoreL1` to prepare an empty store. It runs on Linux with Node.js 22.18.0 or later.
+Action Gateway is a local execution layer for tool calls that can change something. It lets the application ask for approval of an exact request, enforce a shared limit for a task, and inspect what the Gateway recorded. If a result is uncertain, the receipt is not permission to send the action again.
+
+## Install the stable release
+
+**Requirements:** Linux, Node.js 22.18.0 or later, and npm. Start in a new, empty folder to keep the demo separate from your application.
+
+```sh
+npm install @leonardo-tales/action-gateway@0.2.0
+```
+
+This installs the [stable v0.2.0 release](https://github.com/leonardotalesdev/leonardo-tales-action-gateway/releases/tag/v0.2.0#npm). The source checkout also documents the `0.3.0-rc.1` release candidate, including L1 Task-store features. Those candidate instructions are not needed for the stable demo. For version-specific details, see the [v0.2.0 README](https://github.com/leonardotalesdev/leonardo-tales-action-gateway/blob/v0.2.0/README.md).
 
 ## Try ordinary execution
 
-Run from the repository root. The example uses the checked-in compiled public entry point and needs no network or credentials.
+From the folder where you installed the package, run:
 
 ```sh
-node examples/row-export/index.mjs
+node node_modules/@leonardo-tales/action-gateway/examples/row-export/index.mjs
 ```
 
-A synthetic operator approves the requests. The example counts the tool's effects independently of the Gateway receipts.
+If you already have a source checkout, run `node examples/row-export/index.mjs` from its root instead. The [complete v0.2.0 example](https://github.com/leonardotalesdev/leonardo-tales-action-gateway/blob/v0.2.0/examples/row-export/index.mjs) uses fictional data and a simulated approver. Once installed, the demo needs no network or credentials. It counts the tool's effects separately from the Gateway receipts.
 
 ```text
 Task case-17   cap 10 rows
@@ -22,9 +32,13 @@ tool effects = 2
 replay export-2   recorded result   tool effects = 2
 ```
 
-In an installed consumer, run the same file at `node_modules/@leonardo-tales/action-gateway/examples/row-export/index.mjs`.
+The first two requests use 7 of the 10 rows allowed. The third needs 4 rows, so the Gateway blocks it. Repeating the second request returns its recorded result; the effect count stays at 2.
+
+**Terms used below:** A **Task** is the work that shares one limit. A **Run** identifies one execution run within that Task. An **operation key** identifies a specific request for repeat handling and inspection. A **receipt** records what the Gateway observed or decided; it is not independent proof of what happened at the destination. **Reconciliation** is a separate, authorized review of destination evidence when an outcome is unclear.
 
 ## Use the ordinary Gateway
+
+This TypeScript snippet shows how an application wires up the API; it is not a standalone script. Start with the [complete row-export example](https://github.com/leonardotalesdev/leonardo-tales-action-gateway/blob/v0.2.0/examples/row-export/index.mjs) if you want code you can run.
 
 Create a canonical absolute directory owned by the process user with mode `0700`. Reuse it for every Run and restart of the same Task. A different Task or store has an independent allowance.
 
@@ -51,6 +65,8 @@ const receipt = await gateway.execute({
 const latest = await gateway.inspect('export-1')
 ```
 
+Values supplied by your application: `directory` is the private store described above; `taskId` is the durable Task identifier; `expiresAt` is the Task deadline; and `operatorId` identifies the authenticated approver. `reviewWithOperator` obtains that person's decision for this exact request. `exportReviewedRows` is your implementation of the export; it reports an outcome based on what happened at the destination.
+
 The immutable Task configuration pins the cap, unit, expiry, tool and revision, approver and handler timeout. Supply `expiresAt` as a UTC ISO timestamp with milliseconds. The optional `timeoutMs` defaults to ten seconds and is capped at thirty seconds. The optional `now` supplies the host clock. For historical stores, see [Legacy and mixed-version compatibility](#legacy-and-mixed-version-compatibility).
 
 Measure a positive safe integer from the canonical input and immutable host data. The handler receives that input and an `AbortSignal` and must bound its actual effect to the measured amount. Return `{ outcome: 'executed', evidenceId }` after confirming the effect, `{ outcome: 'no-effect', evidenceId }` after establishing its absence, or `{ outcome: 'unknown' }` when uncertain. Numeric signed zero is normalized before hashing, metering, review and dispatch.
@@ -62,6 +78,8 @@ Measure a positive safe integer from the canonical input and immutable host data
 `inspect` returns the observed receipt, including in-flight state, or `null` for an absent key. Storage integrity errors and writer contention can prevent inspection. Receipts report `decision`, `reason`, bindings, approval and evidence references, and current Task totals. `remaining = cap - settled - held`. A cap refusal stays `BLOCKED` if capacity later becomes available. Its `refusalBasis` records the decision-time reason, requested amount and totals when that historical balance exists. Confirmed execution is `EXECUTED`. Receipts convey no dispatch authority.
 
 ## Authority and safety model
+
+Here, **host** means the application that owns and calls the Gateway, not the agent asking for an action. The Gateway does not authenticate your operators or establish what a provider actually did.
 
 The host owns the private directory, Task and operation identity, allowance, metering, tool and credentials, handler, and approver authentication. Give an agent only a narrower wrapper that accepts business input. The host must control every route to the handler and its credentials.
 
@@ -85,6 +103,8 @@ const result = await controller.reconcile({
   evidenceRef: { id: 'export-dossier-1', revision: 1 },
 })
 ```
+
+This snippet also expects application code: `directory` and `taskId` identify the same store and Task; `actorId` is the authenticated reconciliation operator; `trustedNow` supplies trusted time; and `resolveWithHostEvidence` reads and assesses independently verified evidence. See the [complete v0.2.0 reconciliation example](https://github.com/leonardotalesdev/leonardo-tales-action-gateway/blob/v0.2.0/examples/trusted-reconciliation/index.mjs) for the synthetic flow.
 
 `evidenceRef` is a selector with a positive integer revision. Proof comes from the evidence the host independently verifies for the original attempt. The request contains only the fields above. The host supplies the actor, time and assessment. Its resolver receives a frozen context with the request, actor, evidence reference and original subject, including approval, action, amount and attempt binding. The resolver runs outside the writer locks with a 30-second deadline and an `AbortSignal`. Aborting the signal cannot establish that any worker has stopped.
 
